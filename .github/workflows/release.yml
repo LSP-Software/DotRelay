@@ -42,6 +42,7 @@ jobs:
           --health-interval 10s --health-timeout 5s --health-retries 5
     env:
       DATABASE_URL: postgresql://dotrelay:dotrelay@127.0.0.1:5432/dotrelay
+      SHADOW_DATABASE_URL: postgresql://dotrelay:dotrelay@127.0.0.1:5432/dotrelay_shadow
       VALKEY_URL: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,6 +56,8 @@ jobs:
       # the tagged commit itself.
       - run: bun run security:audit
       - run: bunx playwright install --with-deps chromium
+      # db:migrate-check diffs against a Prisma shadow database.
+      - run: bun scripts/create-shadow-database.ts
       - run: bun run verify
       - run: bash scripts/setup-backup-tools.sh
       - run: python3 -m unittest discover -s ops -p 'test_*.py'
