@@ -38,6 +38,13 @@ describe("release workflow", () => {
     expect(runs(release.jobs.verify)).toContain("bun run security:audit");
   });
 
+  test("the verify job creates the shadow database before verify", () => {
+    const steps = runs(release.jobs.verify);
+    const shadow = steps.indexOf("bun scripts/create-shadow-database.ts");
+    expect(shadow).toBeGreaterThan(-1);
+    expect(shadow).toBeLessThan(steps.indexOf("bun run verify"));
+  });
+
   test("no job that can publish or holds secrets runs the built CLI", () => {
     for (const [name, job] of Object.entries(release.jobs)) {
       if (!privileged(job)) continue;
