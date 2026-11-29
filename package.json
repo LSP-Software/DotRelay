@@ -60,6 +60,7 @@
   },
   "overrides": {
     "deepmerge-ts": "8.0.2",
+    "effect": "3.22.5",
     "find-my-way": "9.7.0",
     "fast-uri": "3.1.9",
     "minimatch": "11.0.5",
