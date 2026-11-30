@@ -95,6 +95,7 @@ jobs:
       - name: Install verified pinned Bun toolchain
         run: python3 scripts/setup-bun.py
       - run: bun install --frozen-lockfile
+      - run: bunx playwright install --with-deps chromium
       - run: bun run --cwd apps/cli build
       - run: bun run test:e2e:full
       - run: bun run tracked-tree:clean

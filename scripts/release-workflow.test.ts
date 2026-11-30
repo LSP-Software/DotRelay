@@ -18,6 +18,10 @@ const release = Bun.YAML.parse(
   await Bun.file(join(root, ".github/workflows/release.yml")).text(),
 ) as Workflow;
 
+const ci = Bun.YAML.parse(
+  await Bun.file(join(root, ".github/workflows/ci.yml")).text(),
+) as Workflow;
+
 const runs = (job: Job | undefined): string =>
   (job?.steps ?? []).map((step) => step.run ?? "").join("\n");
 
@@ -43,6 +47,12 @@ describe("release workflow", () => {
     const shadow = steps.indexOf("bun scripts/create-shadow-database.ts");
     expect(shadow).toBeGreaterThan(-1);
     expect(shadow).toBeLessThan(steps.indexOf("bun run verify"));
+  });
+
+  // The release only runs on tags, so a step missing here is found by the
+  // first tag rather than by CI. Keep the full-stack e2e job identical.
+  test("the full-stack e2e job runs the same commands as CI's", () => {
+    expect(runs(release.jobs["e2e-full"])).toBe(runs(ci.jobs["e2e-full"]));
   });
 
   test("no job that can publish or holds secrets runs the built CLI", () => {
