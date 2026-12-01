@@ -78,9 +78,13 @@ export const oidcDiagnostics = (log: string): string[] =>
 const printOidcDiagnostics = async (logsDirectory: string) => {
   const names = await readdir(logsDirectory).catch(() => []);
   const lines: string[] = [];
+  // Diagnostics are best effort: an unreadable log must never replace the
+  // publishing error that follows.
   for (const name of names.sort())
     lines.push(
-      ...oidcDiagnostics(await readFile(join(logsDirectory, name), "utf8")),
+      ...oidcDiagnostics(
+        await readFile(join(logsDirectory, name), "utf8").catch(() => ""),
+      ),
     );
   console.error(
     lines.length > 0
