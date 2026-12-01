@@ -12,7 +12,7 @@ const BODY = `# DotRelay
 - The server never sees variable values, variable names or descriptions, recovery codes or encryption passwords.
 - The server does see GitHub usernames, team membership, project, repository and environment names, and when each change was published and by whom.
 - Losing every device and the recovery code means the values cannot be recovered.
-- Hosted DotRelay is in private alpha: sign-in works once a GitHub account is on the list.
+- The hosted service at dotrelay.dev is in private alpha: sign-in works once a GitHub account is on the list. To ask for access, email support@dotrelay.dev.
 
 ## Install the CLI
 
@@ -25,7 +25,7 @@ const BODY = `# DotRelay
 - \`dotrelay setup\`: sign in with GitHub and set up this computer. Pass a server address to use a self-hosted server.
 - \`dotrelay init\`: run in a project folder to create the project and a development environment.
 - \`dotrelay push\`: upload the local .env, encrypted.
-- \`dotrelay pull\`: download the values for an environment. \`--stdout\` prints them instead of writing a file.
+- \`dotrelay pull\`: download the values for an environment. \`--stdout\` prints them instead of writing a file; on a terminal it also needs \`--reveal\`.
 - \`dotrelay run -- <command>\`: run a command with the values set, without writing them to disk.
 - \`--no-input\` never prompts, for CI and scripts.
 
@@ -39,8 +39,8 @@ const BODY = `# DotRelay
 
 ## Optional
 
-- [Privacy policy](https://dotrelay.dev/privacy)
-- [Terms](https://dotrelay.dev/terms)
+- [Privacy policy](https://dotrelay.dev/privacy): For the hosted service at dotrelay.dev.
+- [Terms](https://dotrelay.dev/terms): For the hosted service at dotrelay.dev.
 `;
 
 export const GET = () =>
