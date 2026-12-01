@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -66,6 +66,33 @@ export const stableReleaseExists = async (
 // --provenance is automatic under trusted publishing; it is kept explicit so a
 // publish that somehow fell back to a token still carries a provenance
 // statement.
+// npm writes why a trusted-publishing exchange failed (the registry's own
+// message) only to its debug log, under the `oidc` prefix. Those lines carry
+// no token, so a failed publish prints them instead of npm's generic
+// ENEEDAUTH.
+export const oidcDiagnostics = (log: string): string[] =>
+  log
+    .split("\n")
+    .filter((line) => /^\d+ (?:verbose|silly|http) oidc /.test(line));
+
+const printOidcDiagnostics = async (logsDirectory: string) => {
+  const names = await readdir(logsDirectory).catch(() => []);
+  const lines: string[] = [];
+  // Diagnostics are best effort: an unreadable log must never replace the
+  // publishing error that follows.
+  for (const name of names.sort())
+    lines.push(
+      ...oidcDiagnostics(
+        await readFile(join(logsDirectory, name), "utf8").catch(() => ""),
+      ),
+    );
+  console.error(
+    lines.length > 0
+      ? `npm trusted publishing:\n${lines.join("\n")}`
+      : "npm logged no trusted-publishing (oidc) messages",
+  );
+};
+
 export const publishCommand = (
   packageDirectory: string,
   tag: string,
@@ -201,7 +228,12 @@ const publish = async () => {
       NPM_TOKEN: _alsoIgnored,
       ...rest
     } = process.env;
-    const env = { ...rest, NPM_CONFIG_USERCONFIG: config };
+    const logsDirectory = join(directory, "logs");
+    const env = {
+      ...rest,
+      NPM_CONFIG_USERCONFIG: config,
+      NPM_CONFIG_LOGS_DIR: logsDirectory,
+    };
     const npm = await npmVersion(env);
     if (!supportsTrustedPublishing(npm))
       throw new Error(
@@ -230,10 +262,12 @@ const publish = async () => {
         stdout: "inherit",
         stderr: "inherit",
       });
-      if ((await child.exited) !== 0)
+      if ((await child.exited) !== 0) {
+        await printOidcDiagnostics(logsDirectory);
         throw new Error(
           `Publishing ${entry.name}@${version} failed. Check that ${entry.name} exists on npmjs.com and lists this repository and workflow file (and, for release.yml, the security-review environment) as a trusted publisher. Packages published before it stay published; re-run the job after fixing the cause.`,
         );
+      }
     }
   } finally {
     await rm(directory, { recursive: true, force: true });

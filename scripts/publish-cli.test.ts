@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { CLI_TARGETS, cliPlatformPackageName } from "./cli-targets";
 import {
   isPublished,
+  oidcDiagnostics,
   publicationOrder,
   publicationTag,
   publishCommand,
@@ -110,4 +111,18 @@ test("a re-run skips only versions the registry already has", () => {
     ),
   ).toThrow(/npm view failed/);
   expect(() => isPublished(ok("1.2.4"), "1.2.3")).toThrow(/unexpected/);
+});
+
+test("a failed publish surfaces npm's trusted-publishing messages only", () => {
+  const log = [
+    "12 verbose cli /usr/bin/node /usr/bin/npm",
+    "40 silly oidc Skipped because no id_token available",
+    "41 verbose oidc Failed token exchange request with body message: no matching trusted publisher",
+    "42 http fetch POST 404 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@dotrelay%2fcli 120ms",
+    "43 verbose stack HttpErrorGeneral: oidc failure",
+  ].join("\n");
+  expect(oidcDiagnostics(log)).toEqual([
+    "40 silly oidc Skipped because no id_token available",
+    "41 verbose oidc Failed token exchange request with body message: no matching trusted publisher",
+  ]);
 });
