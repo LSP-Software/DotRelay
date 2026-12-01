@@ -132,10 +132,30 @@ const openTeamView = async (page: Page) => {
 test("a failed Team member load can be retried from the error itself", async ({
   page,
 }) => {
-  let up = false;
-  await page.route("**/api/v1/teams/*/memberships", (route) => {
+  // The workspace also refetches members on its own every ten seconds, so a
+  // test-side "service is back" flag races that refresh: it can load the
+  // members before the click and take the button away. The service instead
+  // recovers only once "Try again" is clicked, recorded by a capture listener
+  // that runs before React's handler sends the request.
+  await page.addInitScript(() => {
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-testid="retry-members"]')
+        )
+          Object.assign(window, { retryMembersClicked: true });
+      },
+      true,
+    );
+  });
+  await page.route("**/api/v1/teams/*/memberships", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    if (!up)
+    const retried = await page
+      .evaluate(() => "retryMembersClicked" in window)
+      .catch(() => false);
+    if (!retried)
       return route.fulfill({
         status: 503,
         json: { code: "service_unavailable", title: "Service unavailable" },
@@ -163,9 +183,7 @@ test("a failed Team member load can be retried from the error itself", async ({
   await expect(membersCard.getByText("Couldn't load team members")).toBeVisible(
     { timeout: 15_000 },
   );
-  // ...and its "Try again" is real: the service recovers, one click
-  // re-loads the record...
-  up = true;
+  // ...and its "Try again" is real: one click re-loads the record...
   await membersCard.getByRole("button", { name: "Try again" }).click();
   await expect(membersCard.getByText("Ari Stone")).toBeVisible({
     timeout: 15_000,
