@@ -59,6 +59,7 @@
     "typescript6": "npm:@typescript/typescript6@6.0.2"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
     "deepmerge-ts": "8.0.2",
     "effect": "3.22.5",
     "find-my-way": "9.7.0",
