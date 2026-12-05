@@ -3,7 +3,7 @@
 # baked in at build time; CI passes them per environment (dev vs prod
 # origins, and the profile DotRelay's own deployments declare), so the web
 # image is environment-specific.
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS builder
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS builder
 
 ARG NEXT_PUBLIC_WEB_ORIGIN
 ARG NEXT_PUBLIC_DOTRELAY_API_ORIGIN
