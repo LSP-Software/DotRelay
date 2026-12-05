@@ -272,7 +272,7 @@ jobs:
       - run: bun run package:cli:npm --all
       # The package test installs the packed tarballs with npm 11, as publish
       # does.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
       - run: bun scripts/test-cli-package.ts
@@ -348,7 +348,7 @@ jobs:
       # The GitHub release is created as a draft first so a failed upload
       # stops before npm publication, which cannot be undone. It is made
       # public only after npm accepts every package.
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
         with:
           draft: true
           files: |
@@ -360,7 +360,7 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
       # Trusted publishing (OIDC) needs npm 11.5.1+ on Node 22.14+.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
       # Platform packages publish first and the selector last; a re-run
