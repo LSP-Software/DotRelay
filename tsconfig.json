@@ -1,7 +1,7 @@
 {
   "extends": "./tsconfig.server.json",
   "compilerOptions": {
-    "types": ["bun"]
+    "types": ["bun-types"]
   },
   "include": ["scripts/**/*.ts", "playwright.config.ts"]
 }

@@ -15,14 +15,11 @@ type Toolchain = Readonly<{
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => Bun.file(join(root, path)).text();
-const lock = JSON.parse(await read("ops/bun-toolchain.json")) as Toolchain & {
-  readonly lint: Toolchain;
-};
+const lock = JSON.parse(await read("ops/bun-toolchain.json")) as Toolchain;
 const runtimeVersion = lock.revision.slice(0, lock.revision.indexOf("+"));
 
 // Everything that runs DotRelay (the API image, the web build, the compiled
-// CLI, the test suites) uses one stable Bun release. The canary build is kept
-// only because `bun lint` is not in stable releases yet.
+// CLI, the test suites, `bun fmt` and `bun lint`) uses one stable Bun release.
 describe("pinned Bun toolchains", () => {
   test("the runtime toolchain is a stable release", () => {
     expect(lock.revision).toMatch(/^\d+\.\d+\.\d+\+[0-9a-f]{9}$/);
@@ -44,10 +41,23 @@ describe("pinned Bun toolchains", () => {
     ]);
   });
 
-  test("the canary is a separate lint-only toolchain", async () => {
-    expect(lock.lint.revision).toContain("canary");
-    expect(lock.lint.commit).not.toBe(lock.commit);
-    expect(await read("scripts/lint.ts")).toContain("lint");
+  test("lint runs the stable built-in, with no separate toolchain", async () => {
+    expect(Object.keys(lock)).not.toContain("lint");
+    for (const path of [
+      "package.json",
+      "apps/api/package.json",
+      "apps/cli/package.json",
+      "apps/web/package.json",
+      "packages/client/package.json",
+      "packages/contracts/package.json",
+      "packages/database/package.json",
+    ]) {
+      const manifest = JSON.parse(await read(path)) as {
+        scripts: Record<string, string>;
+      };
+      // Without --no-script, `bun lint` would run this same script again.
+      expect(manifest.scripts.lint).toBe("bun lint --no-script");
+    }
   });
 
   test("the API and web images build and run on the runtime toolchain", async () => {

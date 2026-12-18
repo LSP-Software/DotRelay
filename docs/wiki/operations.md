@@ -359,15 +359,13 @@ in #32; do not infer it from database readiness.
 ## Reproducibility and promotion
 
 The Docker bases and PostgreSQL/Valkey service images are digest-pinned. The API image,
-the web build, the compiled CLI and CI run the stable Bun release `1.4.4`, revision
-`38afee6c84fcf48c0edb2466aa4b27d287a59c30` (`oven/bun:1.4.4@sha256:1d22548f…`); Docker
+the web build, the compiled CLI and CI run the stable Bun release `1.5.0`, revision
+`9749a871ac9f4fec0bc51eea60116890314e5e37` (`oven/bun:1.5.0@sha256:01967713…`); Docker
 verifies its reported revision. The matching Linux x64 Bun archive SHA-256 is
-`93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18`. CI installs the
-official, immutable npm packages `@oven/bun-*@1.4.4`, verifies their SHA-512 integrity
-from `ops/bun-toolchain.json` and checks the executable revision before use. A dated
-canary (`@oven/bun-*@1.4.4-canary.20261030.1`, revision
-`da867c60bf0bcbf9d6d36994f8ca0efa42075115`) is pinned the same way, but only runs the
-built-in `bun lint`; it never builds or runs anything that ships. Direct package versions and transitive resolutions are locked; installs must use
+`ad27ca7de655a39872dbc6827bb41cd1bdc321eeeacb6d84861d28908784f7b6`. CI installs the
+official, immutable npm packages `@oven/bun-*@1.5.0`, verifies their SHA-512 integrity
+from `ops/bun-toolchain.json` and checks the executable revision before use. The same
+release runs the built-in `bun fmt` and `bun lint`. Direct package versions and transitive resolutions are locked; installs must use
 `--frozen-lockfile`. Pin changes require the full runtime/crypto matrix again.
 This is repeatable dependency resolution, not a claim of bit-for-bit reproducible
 Next.js/native binaries across different hosts.

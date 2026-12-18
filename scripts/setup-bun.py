@@ -1,9 +1,8 @@
-"""Install the immutable, integrity-verified official @oven Bun npm archives.
+"""Install the immutable, integrity-verified official @oven Bun npm archive.
 
-Two toolchains are pinned in ops/bun-toolchain.json: the stable runtime that
-builds, tests and ships DotRelay, and a dated canary used only for `bun lint`.
-Dated npm versions survive canary GitHub asset replacement. Never resolve a
-moving npm tag. Fail closed on missing archives, changed bytes or wrong revision.
+ops/bun-toolchain.json pins the stable release that formats, lints, builds,
+tests and ships DotRelay. Never resolve a moving npm tag. Fail closed on
+missing archives, changed bytes or wrong revision.
 """
 import hashlib
 import base64
@@ -27,7 +26,7 @@ name = "bun.exe" if system == "windows" else "bun"
 
 
 def install(toolchain):
-    """Download, verify and unpack one pinned toolchain; return its directory."""
+    """Download, verify and unpack the pinned toolchain; return its directory."""
     asset = next(a for a in toolchain["assets"] if a["name"] == f"@oven/bun-{system}-{arch}")
     directory = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / ("dotrelay-bun-" + toolchain["commit"])
     directory.mkdir(parents=True, exist_ok=True)
@@ -58,16 +57,8 @@ def install(toolchain):
     return directory, revision
 
 
-# The stable runtime toolchain goes on PATH: it builds, tests and ships
-# DotRelay. The canary is installed beside it only for `bun lint`, which
-# scripts/lint.ts finds through DOTRELAY_LINT_BUN.
 runtime, runtime_revision = install(lock)
-lint, lint_revision = install(lock["lint"])
 if os.environ.get("GITHUB_PATH"):
     with open(os.environ["GITHUB_PATH"], "a") as output:
         output.write(str(runtime) + "\n")
-if os.environ.get("GITHUB_ENV"):
-    with open(os.environ["GITHUB_ENV"], "a") as output:
-        output.write("DOTRELAY_LINT_BUN=" + str(lint / name) + "\n")
 print("Verified Bun " + runtime_revision + " at " + str(runtime))
-print("Verified lint-only Bun " + lint_revision + " at " + str(lint / name))
