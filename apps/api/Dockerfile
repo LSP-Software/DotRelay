@@ -1,10 +1,10 @@
 # DotRelay API (Bun/Hono). Build context = repository root: bun workspaces
 # and the Prisma client generation (postinstall) resolve at the root.
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS builder
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS builder
 
 WORKDIR /app
 COPY . .
-RUN test "$(bun --revision)" = "1.4.4+38afee6c8" && bun install --frozen-lockfile
+RUN test "$(bun --revision)" = "1.5.0+9749a871a" && bun install --frozen-lockfile
 # Build only the API: bun bundles the workspace dependencies from source, so
 # turbo and the Next.js web build are not needed for this image.
 RUN bun run --cwd apps/api build
@@ -12,7 +12,7 @@ RUN bun run --cwd apps/api build
 # Runtime. The full builder tree (node_modules, built API, @dotrelay/database
 # with its migrations and generated Prisma client) is copied over so that
 # `bun x prisma` resolves from the root node_modules at deploy time.
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
 
 # Unprivileged runtime user. The API only reads /app (code, migrations, the
 # generated Prisma client) and reaches the database over the network, so it

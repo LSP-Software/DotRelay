@@ -9,7 +9,7 @@
   "scripts": {
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "lint": "bun ../../scripts/lint.ts",
+    "lint": "bun lint --no-script",
     "typecheck": "bun check",
     "test:unit": "bun test src"
   },

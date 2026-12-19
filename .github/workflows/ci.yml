@@ -15,10 +15,9 @@ permissions:
   contents: read
 
 env:
-  # Stable Bun builds, tests and ships DotRelay (ops/bun-toolchain.json).
-  # scripts/setup-bun.py also installs a pinned canary, used only for the
-  # built-in `bun lint` that stable releases do not include yet.
-  BUN_VERSION: 38afee6c84fcf48c0edb2466aa4b27d287a59c30
+  # Stable Bun formats, lints, builds, tests and ships DotRelay
+  # (ops/bun-toolchain.json).
+  BUN_VERSION: 9749a871ac9f4fec0bc51eea60116890314e5e37
 
 jobs:
   check:

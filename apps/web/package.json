@@ -8,7 +8,7 @@
     "smoke": "bun ../../scripts/smoke-web.ts",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "lint": "bun ../../scripts/lint.ts",
+    "lint": "bun lint --no-script",
     "typecheck": "bun check",
     "test:unit": "bun test app lib",
     "test:e2e": "playwright test --config=../../playwright.config.ts"
