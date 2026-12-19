@@ -69,6 +69,18 @@ describe("pinned Bun toolchains", () => {
     }
   });
 
+  test("the API bundle reads NODE_ENV at run time", async () => {
+    // Since Bun 1.5, `bun build` defaults to production and inlines
+    // NODE_ENV, which would fold the database client's production check
+    // into the bundle. The define keeps it a run-time read.
+    const api = JSON.parse(await read("apps/api/package.json")) as {
+      scripts: Record<string, string>;
+    };
+    expect(api.scripts.build).toContain(
+      "--define process.env.NODE_ENV=process.env.NODE_ENV",
+    );
+  });
+
   test("hosted builds, the package manager pin and the runtime matrix agree", async () => {
     const railpack = JSON.parse(await read("railpack.json")) as {
       packages: { bun: string };
@@ -76,8 +88,16 @@ describe("pinned Bun toolchains", () => {
     expect(railpack.packages.bun).toBe(runtimeVersion);
     const manifest = JSON.parse(await read("package.json")) as {
       packageManager: string;
+      devDependencies: Record<string, string>;
     };
     expect(manifest.packageManager).toBe(`bun@${runtimeVersion}`);
+    // bun-types is released in step with Bun; keep the types on the runtime.
+    expect(manifest.devDependencies["bun-types"]).toBe(runtimeVersion);
+    for (const path of [
+      ".github/workflows/ci.yml",
+      ".github/workflows/release.yml",
+    ])
+      expect(await read(path)).toContain(`BUN_VERSION: ${lock.commit}`);
     expect(await read("docs/wiki/crypto.md")).toContain(
       `Bun \`${runtimeVersion}\``,
     );
