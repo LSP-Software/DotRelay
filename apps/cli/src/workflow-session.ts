@@ -432,11 +432,14 @@ export const loadWorkflowSession = async (
   // Saves an epoch key to the account and returns the key now in force.
   // Another Device can save one after this session read the boundary: an open
   // dashboard polls during setup and keys the Project init just created. The
-  // first saved key wins, so the loser adopts it.
+  // first saved key wins, so a freshly minted key gives way to it. A key this
+  // Device already held is proven ("keep") and never does: swapping it would
+  // lose what it sealed, and a recovered rotation's only copy.
   const publishEpochKey = async (
     contentKey: Uint8Array,
     masterKey: Uint8Array,
     userId: string,
+    onConflict: "adopt" | "keep",
   ): Promise<Uint8Array> => {
     const envelope = await createAccountKeyEnvelope({
       serverProfileId: options.profile.pin.serverProfileId,
@@ -482,10 +485,13 @@ export const loadWorkflowSession = async (
     const saved = latest.accountKeyEnvelope
       ? await openEpochEnvelope(latest.accountKeyEnvelope, masterKey)
       : undefined;
-    if (!saved)
+    if (
+      !saved ||
+      (onConflict === "keep" && bytesToHex(saved) !== bytesToHex(contentKey))
+    )
       throw new CliError(
         "conflict",
-        "another device already saved a key for this project epoch to your account, and this device couldn't open it. Run the command again to retry.",
+        "another device already saved a key for this project epoch to your account, and this device couldn't use it. Run the command again to retry.",
         {},
         "account_key_envelope_conflict",
       );
@@ -535,6 +541,7 @@ export const loadWorkflowSession = async (
       crypto.getRandomValues(new Uint8Array(32)),
       accountMasterKey,
       userId,
+      "adopt",
     );
     epochEnvelopePublished = true;
   } else if (epochKey === undefined && boundary.epochGrant) {
@@ -595,10 +602,11 @@ export const loadWorkflowSession = async (
     boundary.environment.projectId &&
     boundary.session.userId
   )
-    epochKey = await publishEpochKey(
+    await publishEpochKey(
       epochKey,
       accountMasterKey,
       boundary.session.userId,
+      "keep",
     );
   if (recoveredRotationKey && boundary.environment.projectId) {
     if (accountMasterKey === null)
