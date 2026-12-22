@@ -485,13 +485,17 @@ export const loadWorkflowSession = async (
     const saved = latest.accountKeyEnvelope
       ? await openEpochEnvelope(latest.accountKeyEnvelope, masterKey)
       : undefined;
-    if (
-      !saved ||
-      (onConflict === "keep" && bytesToHex(saved) !== bytesToHex(contentKey))
-    )
+    if (!saved)
       throw new CliError(
         "conflict",
         "another device already saved a key for this project epoch to your account, and this device couldn't use it. Run the command again to retry.",
+        {},
+        "account_key_envelope_conflict",
+      );
+    if (onConflict === "keep" && bytesToHex(saved) !== bytesToHex(contentKey))
+      throw new CliError(
+        "conflict",
+        "another device saved a different key for this project epoch to your account. This device kept its own key and shared nothing.",
         {},
         "account_key_envelope_conflict",
       );

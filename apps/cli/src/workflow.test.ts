@@ -6011,6 +6011,7 @@ describe("protected CLI workflows", () => {
     expect(result.exitCode).toBe(4);
     expect(JSON.parse(result.stderr)).toMatchObject({
       code: "account_key_envelope_conflict",
+      detail: expect.stringContaining("different key"),
     });
     expect(pinned).toBeUndefined();
     // It stops before sharing either key with the peer Device.
