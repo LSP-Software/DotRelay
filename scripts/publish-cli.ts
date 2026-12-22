@@ -152,8 +152,11 @@ const checkTrustedPublishing = async () => {
     );
 };
 
+export const tarballUrl = (name: string, version: string): string =>
+  `https://registry.npmjs.org/${name}/-/${name.slice(name.indexOf("/") + 1)}-${version}.tgz`;
+
 // npm accepts a publish before it serves the version, sometimes by several
-// minutes. The release is announced only once every package can be installed.
+// minutes, and lists the version before its tarball can be downloaded. The release is announced only once every package can be installed.
 export const waitUntilPublished = async (
   names: readonly string[],
   published: (name: string) => Promise<boolean>,
@@ -357,7 +360,9 @@ const publish = async () => {
     console.log("Waiting for npm to serve every package");
     await waitUntilPublished(
       packages.map(({ name }) => name),
-      published,
+      async (name) =>
+        (await published(name)) &&
+        (await fetch(tarballUrl(name, version), { method: "HEAD" })).ok,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

@@ -8,6 +8,7 @@ import {
   publishCommand,
   stableReleaseExists,
   supportsTrustedPublishing,
+  tarballUrl,
   trustedPublishingRefusal,
   waitUntilPublished,
 } from "./publish-cli";
@@ -174,4 +175,10 @@ test("publication finishes only once npm serves every package", async () => {
       2,
     ),
   ).rejects.toThrow("does not serve b yet");
+});
+
+test("the tarball URL matches npm's layout for scoped packages", () => {
+  expect(tarballUrl("@dotrelay/cli-linux-x64", "0.1.0-alpha.4")).toBe(
+    "https://registry.npmjs.org/@dotrelay/cli-linux-x64/-/cli-linux-x64-0.1.0-alpha.4.tgz",
+  );
 });
