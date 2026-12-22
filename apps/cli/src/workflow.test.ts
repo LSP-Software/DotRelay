@@ -26,6 +26,7 @@ import {
   generateRecoveryCode,
   openAccountKeyTransfer,
   parseAccountKeyTransfer,
+  projectEpochKeyCommitment,
   resetMemoryCredentialStore,
 } from "@dotrelay/client";
 import {
@@ -53,6 +54,7 @@ import {
   consumeDisplayedRecoveryCode,
   PENDING_RECOVERY_CODE_SERVICE,
 } from "./workflow-account-key";
+import { loadAccountTrustPins } from "./workflow-account-trust";
 import { missingProjectKeyNotice } from "./workflow-session";
 
 const profile = {
@@ -5873,6 +5875,72 @@ describe("protected CLI workflows", () => {
     expect(
       service.publishedEnvelopes().filter((id) => id.startsWith("project:")),
     ).toHaveLength(1);
+  });
+
+  test("an unlocked Device adopts the epoch key another Device saved first", async () => {
+    const amk = generateAccountMasterKey();
+    const epochKey = crypto.getRandomValues(new Uint8Array(32));
+    const bootstrap = await createDeviceBootstrap({
+      pin: profile.pin,
+      userId: ids.user,
+      deviceId: ids.device,
+    });
+    const fixture = await accountKeyFixture(bootstrap, {
+      accountMasterKey: amk,
+      projectEpochKey: epochKey,
+    });
+    const runtime = await setup({ bootstrap, grantsReady: false });
+    await runtime.deviceStorage.saveAccountKey(
+      { pin: profile.pin, deviceId: uuidToBytes(ids.device) },
+      amk,
+    );
+    const service = accountKeyService(runtime.admin);
+    // The dashboard saves its key between this session's boundary read and
+    // its own publish, so the first boundary carries no envelope.
+    let conflicted = false;
+    const admin: StrictJsonClient = {
+      get: async (path, fields) => {
+        const body = await service.admin.get(path, fields);
+        return conflicted && path.startsWith("/api/v1/workspace/boundary")
+          ? { ...body, accountKeyEnvelope: fixture.envelopeObject }
+          : body;
+      },
+      post: async (path, body, fields, options) => {
+        if (path === "/api/v1/account-keys/envelopes" && body.projectId) {
+          conflicted = true;
+          throw new CliError("conflict", "conflict", {}, "state_conflict");
+        }
+        return service.admin.post(path, body, fields, options);
+      },
+    };
+    const history = await run(
+      [
+        "history",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--no-input",
+        "--json",
+      ],
+      { ...runtime, admin },
+    );
+    expect(history.stderr).toBe("");
+    expect(history.exitCode).toBe(0);
+    expect(conflicted).toBe(true);
+    // The pin proves the session went on with the winning key, not its own.
+    const pins = await loadAccountTrustPins({
+      profile,
+      stateDirectory: runtime.stateDirectory,
+    } as Parameters<typeof loadAccountTrustPins>[0]);
+    expect(pins.projects?.[ids.project]?.keys["1"]).toBe(
+      await projectEpochKeyCommitment({
+        serverProfileId: profile.pin.serverProfileId,
+        projectId: ids.project,
+        epoch: 1,
+        key: epochKey,
+      }),
+    );
   });
 
   test("an unlocked Device with an older grant publishes its existing key for recovery", async () => {
