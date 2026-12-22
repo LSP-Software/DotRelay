@@ -6,6 +6,7 @@ type Job = Readonly<{
   needs?: string | readonly string[];
   permissions?: Readonly<Record<string, string>>;
   environment?: string;
+  uses?: string;
   steps?: readonly Step[];
 }>;
 type Workflow = Readonly<{
@@ -70,6 +71,36 @@ describe("release workflow", () => {
     expect(privileged(smoke as Job)).toBe(false);
     expect(runs(smoke)).toContain("bun scripts/test-cli-package.ts");
     expect(needs(smoke)).toContain("build-cli");
-    expect(needs(release.jobs.publish)).toContain("smoke-cli-package");
+    expect(needs(release.jobs.release)).toContain("smoke-cli-package");
+  });
+
+  // GitHub asks for approval once per job, so a second job in the environment
+  // is a second approval, and a release that can stop half way.
+  test("a release has exactly one approval", () => {
+    const gated = Object.entries(release.jobs).filter(
+      ([, job]) => job.environment !== undefined || job.uses !== undefined,
+    );
+    expect(gated.map(([name]) => name)).toEqual(["release"]);
+    expect(release.jobs.release?.environment).toBe("security-review");
+    expect([...needs(release.jobs.release)].sort()).toEqual([
+      "build-cli",
+      "build-images",
+      "smoke-cli-package",
+    ]);
+  });
+
+  test("every target is checked, then production deploys before npm publishes", () => {
+    const steps = runs(release.jobs.release);
+    const order = [
+      'test "$SECURITY_REVIEW_APPROVED_SHA" = "$GITHUB_SHA"',
+      "bun scripts/publish-cli.ts --check",
+      "bash scripts/deploy-hosted.sh check",
+      "bash scripts/deploy-hosted.sh deploy",
+      "skopeo copy",
+      "bun scripts/publish-cli.ts\n",
+      "gh release edit",
+    ].map((command) => steps.indexOf(command));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((left, right) => left - right));
   });
 });

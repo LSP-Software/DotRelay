@@ -93,6 +93,86 @@ const printOidcDiagnostics = async (logsDirectory: string) => {
   );
 };
 
+// Performs the exchange `npm publish` would, for one package, and discards the
+// credential. It publishes nothing, so a release can prove npm trusts it for
+// every package before it changes anything. Returns npm's reason on refusal.
+export const trustedPublishingRefusal = async (
+  packageName: string,
+  idToken: string,
+  fetchRegistry: typeof fetch = fetch,
+): Promise<string | undefined> => {
+  const response = await fetchRegistry(
+    `https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${packageName.replaceAll("/", "%2f")}`,
+    { method: "POST", headers: { authorization: `Bearer ${idToken}` } },
+  );
+  const body = (await response.json().catch(() => ({}))) as {
+    readonly token?: unknown;
+    readonly message?: unknown;
+  };
+  if (response.ok && typeof body.token === "string") return undefined;
+  return typeof body.message === "string"
+    ? body.message
+    : `HTTP ${response.status}`;
+};
+
+const githubIdToken = async (): Promise<string> => {
+  // biome-ignore lint/suspicious/noUndeclaredEnvVars: this release-only command runs directly, outside Turbo.
+  const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  // biome-ignore lint/suspicious/noUndeclaredEnvVars: this release-only command runs directly, outside Turbo.
+  const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken)
+    throw new Error(
+      "The npm check needs the GitHub OIDC token. Give the job `permissions: id-token: write`.",
+    );
+  const url = new URL(requestUrl);
+  url.searchParams.append("audience", "npm:registry.npmjs.org");
+  const response = await fetch(url, {
+    headers: { authorization: `Bearer ${requestToken}` },
+  });
+  const body = (await response.json().catch(() => ({}))) as {
+    readonly value?: unknown;
+  };
+  if (!response.ok || typeof body.value !== "string")
+    throw new Error(
+      `GitHub did not issue an OIDC token (HTTP ${response.status})`,
+    );
+  return body.value;
+};
+
+const checkTrustedPublishing = async () => {
+  const refusals: string[] = [];
+  for (const { name } of publicationOrder()) {
+    const refusal = await trustedPublishingRefusal(name, await githubIdToken());
+    console.log(`${name}: ${refusal ?? "trusted"}`);
+    if (refusal !== undefined) refusals.push(name);
+  }
+  if (refusals.length > 0)
+    throw new Error(
+      `npm does not trust this workflow to publish ${refusals.join(", ")}. Nothing has been released. Add the trusted publisher on npmjs.com (npm drops one that does not publish within two days), then re-run the job.`,
+    );
+};
+
+// npm accepts a publish before it serves the version, sometimes by several
+// minutes. The release is announced only once every package can be installed.
+export const waitUntilPublished = async (
+  names: readonly string[],
+  published: (name: string) => Promise<boolean>,
+  pause: () => Promise<unknown> = () => Bun.sleep(15_000),
+  attempts = 80,
+): Promise<void> => {
+  let missing = names;
+  for (let attempt = 1; ; attempt += 1) {
+    const served = await Promise.all(missing.map(published));
+    missing = missing.filter((_, index) => !served[index]);
+    if (missing.length === 0) return;
+    if (attempt >= attempts)
+      throw new Error(
+        `npm accepted but does not serve ${missing.join(", ")} yet. Wait until it does, then re-run the job.`,
+      );
+    await pause();
+  }
+};
+
 export const publishCommand = (
   packageDirectory: string,
   tag: string,
@@ -239,21 +319,26 @@ const publish = async () => {
       throw new Error(
         `Trusted publishing needs npm 11.5.1 or later; this job has npm ${npm || "(unknown)"}. Install Node 24 with actions/setup-node before publishing.`,
       );
+    const published = async (name: string) =>
+      isPublished(
+        await capture(
+          [
+            "npm",
+            "view",
+            `${name}@${version}`,
+            "version",
+            "--prefer-online",
+            "--registry=https://registry.npmjs.org/",
+          ],
+          env,
+        ),
+        version,
+      );
     for (const entry of packages) {
       // A re-run after a partial failure skips what the registry already
       // has: a published version can never be replaced, and is never
       // unpublished.
-      const view = await capture(
-        [
-          "npm",
-          "view",
-          `${entry.name}@${version}`,
-          "version",
-          "--registry=https://registry.npmjs.org/",
-        ],
-        env,
-      );
-      if (isPublished(view, version)) {
+      if (await published(entry.name)) {
         console.log(`${entry.name}@${version} is already published; skipping`);
         continue;
       }
@@ -269,13 +354,21 @@ const publish = async () => {
         );
       }
     }
+    console.log("Waiting for npm to serve every package");
+    await waitUntilPublished(
+      packages.map(({ name }) => name),
+      published,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 };
 
 if (import.meta.main) {
-  await publish().catch((error: unknown) => {
+  const run = process.argv.includes("--check")
+    ? checkTrustedPublishing
+    : publish;
+  await run().catch((error: unknown) => {
     console.error(
       error instanceof Error ? error.message : "CLI publication failed",
     );

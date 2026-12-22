@@ -99,69 +99,38 @@ jobs:
       - run: bun run test:e2e:full
       - run: bun run tracked-tree:clean
 
+  # Images are built before the approval, without credentials, and saved as OCI
+  # archives. The release job pushes these exact bytes, attestations included.
   build-images:
-    name: build and push images
+    name: build ${{ matrix.image }} image
     needs: [verify, e2e-full]
-    # Public images for self-hosters. Hosted production does not pull them:
-    # Coolify builds the tagged commit with railpack (deploy-prod). The mutable
-    # latest-stable tag still clears the security-review gate before it moves.
-    environment: security-review
+    strategy:
+      matrix:
+        image: [api, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
-      - name: Require independent approval of this exact commit (stable)
-        env:
-          SECURITY_REVIEW_APPROVED_SHA: ${{ vars.SECURITY_REVIEW_APPROVED_SHA }}
-          SECURITY_REVIEW_REPORT_SHA256: ${{ vars.SECURITY_REVIEW_REPORT_SHA256 }}
-        run: |
-          # Prereleases (alpha, beta, rc) still need an approver in the
-          # security-review environment, but not the independent review:
-          # testers must not store real secrets in them. Stable releases
-          # require the review of this exact commit.
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "::notice::$GITHUB_REF_NAME is a prerelease without independent security review. Keep production admission restricted to the alpha allow-list."
-            exit 0
-          fi
-          test "$SECURITY_REVIEW_APPROVED_SHA" = "$GITHUB_SHA"
-          [[ "$SECURITY_REVIEW_REPORT_SHA256" =~ ^[0-9a-f]{64}$ ]]
       # Alphas are versions of the production service, so every release
       # builds for the production origins.
-      - name: resolve release origins
-        id: origins
-        run: |
-          echo "web-origin=https://dotrelay.dev" >> "$GITHUB_OUTPUT"
-          echo "api-origin=https://api.dotrelay.dev" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: build and push API image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
-          file: apps/api/Dockerfile
-          push: true
+          file: apps/${{ matrix.image }}/Dockerfile
+          push: false
           provenance: mode=max
           sbom: true
-          tags: |
-            docker.io/lspsoftware/dotrelay-api:${{ github.ref_name }}
-            docker.io/lspsoftware/dotrelay-api:${{ contains(github.ref_name, '-') && 'latest-alpha' || 'latest-stable' }}
-      - name: build and push web image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: .
-          file: apps/web/Dockerfile
-          push: true
-          provenance: mode=max
-          sbom: true
-          tags: |
-            docker.io/lspsoftware/dotrelay-web:${{ github.ref_name }}
-            docker.io/lspsoftware/dotrelay-web:${{ contains(github.ref_name, '-') && 'latest-alpha' || 'latest-stable' }}
+          outputs: type=oci,dest=${{ runner.temp }}/${{ matrix.image }}.tar
           build-args: |
-            NEXT_PUBLIC_WEB_ORIGIN=${{ steps.origins.outputs.web-origin }}
-            NEXT_PUBLIC_DOTRELAY_API_ORIGIN=${{ steps.origins.outputs.api-origin }}
-            NEXT_PUBLIC_DOTRELAY_WEB_PROFILE=hosted
+            ${{ matrix.image == 'web' && 'NEXT_PUBLIC_WEB_ORIGIN=https://dotrelay.dev' || '' }}
+            ${{ matrix.image == 'web' && 'NEXT_PUBLIC_DOTRELAY_API_ORIGIN=https://api.dotrelay.dev' || '' }}
+            ${{ matrix.image == 'web' && 'NEXT_PUBLIC_DOTRELAY_WEB_PROFILE=hosted' || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-${{ matrix.image }}
+          path: ${{ runner.temp }}/${{ matrix.image }}.tar
+          if-no-files-found: error
+          compression-level: 0
 
   build-cli:
     name: build CLI (${{ matrix.os }})
@@ -276,11 +245,20 @@ jobs:
           node-version: 24.22.3
       - run: bun scripts/test-cli-package.ts
 
-  publish:
-    name: publish CLI binaries and npm selector
+  # The only job in the security-review environment, so a release has exactly
+  # one approval and everything that can fail without credentials fails before
+  # it. Keep it one job: GitHub asks for approval once per job.
+  #
+  # Order: prove every credential works, deploy production, then publish.
+  # Nothing is public until production serves this commit, and npm, which
+  # cannot be undone, comes after everything replaceable. Every step can be
+  # repeated, so "Re-run failed jobs" finishes an interrupted release.
+  release:
+    name: release (deploy, images, npm)
     needs: [build-cli, build-images, smoke-cli-package]
     environment: security-review
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: write
       id-token: write
@@ -344,9 +322,34 @@ jobs:
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-path: release-binaries/**/*
-      # The GitHub release is created as a draft first so a failed upload
-      # stops before npm publication, which cannot be undone. It is made
-      # public only after npm accepts every package.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      # Preflight: nothing below may start until all three targets accept us.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # Trusted publishing (OIDC) needs npm 11.5.1+ on Node 22.14+.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+      - name: check npm accepts this workflow for every package
+        run: bun scripts/publish-cli.ts --check
+      - name: check the production deployment settings
+        env:
+          COMMIT: ${{ github.sha }}
+          COOLIFY_ENDPOINT: ${{ vars.COOLIFY_ENDPOINT }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          API_APP: ${{ vars.COOLIFY_API_APP_UUID }}
+          WEB_APP: ${{ vars.COOLIFY_WEB_APP_UUID }}
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          SERVER_PROFILE_ID: ${{ vars.SERVER_PROFILE_ID }}
+        run: bash scripts/deploy-hosted.sh check
+      # A draft until everything below succeeds, so a failed upload stops here.
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           draft: true
@@ -358,10 +361,33 @@ jobs:
             ${{ steps.provenance.outputs.bundle-path }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-      # Trusted publishing (OIDC) needs npm 11.5.1+ on Node 22.14+.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.22.3
+      # Every approved v* tag deploys production; alpha, beta and rc are
+      # versions of dotrelay.dev, admitted by the API's alpha allow-list.
+      - name: deploy production
+        env:
+          COMMIT: ${{ github.sha }}
+          COOLIFY_ENDPOINT: ${{ vars.COOLIFY_ENDPOINT }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          API_APP: ${{ vars.COOLIFY_API_APP_UUID }}
+          WEB_APP: ${{ vars.COOLIFY_WEB_APP_UUID }}
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          SERVER_PROFILE_ID: ${{ vars.SERVER_PROFILE_ID }}
+        run: bash scripts/deploy-hosted.sh deploy
+      # Public images for self-hosters. Hosted production does not pull them:
+      # Coolify builds the tagged commit with railpack.
+      - name: push the API and web images
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          CHANNEL_TAG: ${{ contains(github.ref_name, '-') && 'latest-alpha' || 'latest-stable' }}
+        run: |
+          for tag in "$RELEASE_TAG" "$CHANNEL_TAG"; do
+            for image in api web; do
+              skopeo copy --all --preserve-digests --retry-times 3 \
+                "oci-archive:$RUNNER_TEMP/images/$image.tar" \
+                "docker://docker.io/lspsoftware/dotrelay-$image:$tag"
+            done
+          done
       # Platform packages publish first and the selector last; a re-run
       # skips versions npm already has.
       - name: publish npm platform packages, then the selector
@@ -371,36 +397,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-
-  # Every approved v* tag deploys production; alpha, beta and rc are versions
-  # of dotrelay.dev, admitted by the API's alpha allow-list. Stable tags also
-  # need the independent review of this exact commit.
-  prod-review-gate:
-    name: production review gate
-    needs: [build-cli, build-images, publish]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify recorded privacy-boundary approval
-        env:
-          SECURITY_REVIEW_APPROVED_SHA: ${{ vars.SECURITY_REVIEW_APPROVED_SHA }}
-          SECURITY_REVIEW_REPORT_SHA256: ${{ vars.SECURITY_REVIEW_REPORT_SHA256 }}
-        run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "::notice::$GITHUB_REF_NAME is a prerelease without independent security review. Keep production admission restricted to the alpha allow-list."
-            exit 0
-          fi
-          test "$SECURITY_REVIEW_APPROVED_SHA" = "$GITHUB_SHA"
-          [[ "$SECURITY_REVIEW_REPORT_SHA256" =~ ^[0-9a-f]{64}$ ]]
-
-  # Settings and the scoped Coolify token live in the `security-review`
-  # environment, which needs an approver and accepts only v* tags.
-  deploy-prod:
-    name: deploy prod
-    needs: [prod-review-gate]
-    uses: ./.github/workflows/deploy.yml
-    # A called workflow sees no secrets, not even its environment's, unless
-    # the caller passes them on.
-    secrets: inherit
-    with:
-      environment: security-review
-      commit: ${{ github.sha }}
