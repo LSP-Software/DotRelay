@@ -156,8 +156,14 @@ The release concurrency queue retains up to 100 pending tags.
 
 ## Release gate
 
-Image builds, CLI publication and production deploys run in the `security-review` GitHub
-environment, which requires an approver and accepts only `v*` tags. Stable tags also require
+A release needs one approval. Everything that needs no credentials (tests, CLI builds, image
+builds, the packaged-CLI smoke test) runs first. The single `release` job then runs in the
+`security-review` GitHub environment, which requires an approver and accepts only `v*` tags. It
+checks its access to Docker Hub, npm (all six packages) and Coolify before changing anything,
+then deploys production, pushes the images, publishes to npm and makes the GitHub release
+public. npm comes last because a published version cannot be withdrawn. If a step fails, fix
+the cause and use **Re-run failed jobs**, which needs a fresh approval; finished steps are safe to
+repeat. Stable tags also require
 `SECURITY_REVIEW_APPROVED_SHA` to equal the tagged commit and `SECURITY_REVIEW_REPORT_SHA256` to
 hold the independent review report's hash. Prerelease tags (`-alpha`, `-beta`, `-rc`) skip that
 check, and their release manifest records `"independentReview": "none (prerelease)"`. Admit

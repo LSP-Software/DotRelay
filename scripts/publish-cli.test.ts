@@ -8,6 +8,9 @@ import {
   publishCommand,
   stableReleaseExists,
   supportsTrustedPublishing,
+  tarballUrl,
+  trustedPublishingRefusal,
+  waitUntilPublished,
 } from "./publish-cli";
 
 test("npm publication carries signed provenance", () => {
@@ -125,4 +128,57 @@ test("a failed publish surfaces npm's trusted-publishing messages only", () => {
     "40 silly oidc Skipped because no id_token available",
     "41 verbose oidc Failed token exchange request with body message: no matching trusted publisher",
   ]);
+});
+
+test("the npm check reports a refusal without publishing", async () => {
+  const requests: string[] = [];
+  const registry = (status: number, body: unknown) =>
+    (async (url: string) => {
+      requests.push(url);
+      return new Response(JSON.stringify(body), { status });
+    }) as unknown as typeof fetch;
+  expect(
+    await trustedPublishingRefusal(
+      "@dotrelay/cli",
+      "id",
+      registry(201, { token: "t" }),
+    ),
+  ).toBeUndefined();
+  expect(requests).toEqual([
+    "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@dotrelay%2fcli",
+  ]);
+  expect(
+    await trustedPublishingRefusal(
+      "@dotrelay/cli",
+      "id",
+      registry(404, { message: "package not found" }),
+    ),
+  ).toBe("package not found");
+  expect(
+    await trustedPublishingRefusal("@dotrelay/cli", "id", registry(200, {})),
+  ).toBe("HTTP 200");
+});
+
+test("publication finishes only once npm serves every package", async () => {
+  const polls: string[] = [];
+  const slow = async (name: string) => {
+    polls.push(name);
+    return name === "a" || polls.length > 3;
+  };
+  await waitUntilPublished(["a", "b"], slow, async () => {});
+  expect(polls).toEqual(["a", "b", "b", "b"]);
+  await expect(
+    waitUntilPublished(
+      ["a", "b"],
+      async (name) => name === "a",
+      async () => {},
+      2,
+    ),
+  ).rejects.toThrow("does not serve b yet");
+});
+
+test("the tarball URL matches npm's layout for scoped packages", () => {
+  expect(tarballUrl("@dotrelay/cli-linux-x64", "0.1.0-alpha.4")).toBe(
+    "https://registry.npmjs.org/@dotrelay/cli-linux-x64/-/cli-linux-x64-0.1.0-alpha.4.tgz",
+  );
 });

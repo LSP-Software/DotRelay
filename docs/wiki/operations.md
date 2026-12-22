@@ -229,7 +229,8 @@ manual migration receipt. See
 `deploy.yml` reads everything from the GitHub environment it runs in, so a
 workflow edited on another branch can read none of it. `ci.yml` deploys with
 the `dev` environment (usable only from `main`, no approval); `release.yml`
-deploys with `security-review` (an approver, `v*` tags only).
+deploys with `security-review` (an approver, `v*` tags only) inside its single
+approved job. Both run `scripts/deploy-hosted.sh`.
 
 | Name                   | Kind     | Meaning                                           |
 | ---------------------- | -------- | ------------------------------------------------- |

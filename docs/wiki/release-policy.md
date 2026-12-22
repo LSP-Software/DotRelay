@@ -36,17 +36,17 @@ the observability privacy boundary to the release record. The approval must veri
 Diagnostic Events, Audit Facts, Security Request Logs, hosted cleanup, self-hosted cleanup, and
 access controls still match the canonical Wiki policy. A missing approval or a hosted/self-hosted
 parity exception blocks the production release. The `security-review` GitHub Environment used by the
-publish job must be configured with the security owner as a required reviewer; its deployment
+release job must be configured with the security owner as a required reviewer; its deployment
 approval is the release evidence. The environment must also define the protected variables
 `SECURITY_REVIEW_APPROVED_SHA`, set to the exact commit the review approved, and
 `SECURITY_REVIEW_REPORT_SHA256`, the 64-character lowercase hex SHA-256 of the review report. The
-image, publish and production deploy jobs check after the environment gate that the approved SHA
+release job checks after the environment gate that the approved SHA
 equals the tagged commit and that the report hash is well formed, and refuse to continue otherwise.
-The publish job binds both values into the release evidence.
+The release job binds both values into the release evidence.
 
 The release's verify job runs `bun run security:audit` on the tagged commit. The packaged CLI
 binaries are executed only by the `smoke-cli-package` job, which has read-only permissions, no
-environment and no secrets; the publish job, which holds write, OIDC and attestation permissions,
+environment and no secrets; the release job, which holds write, OIDC and attestation permissions,
 never runs them, and `npm pack` and `npm publish` there run with `--ignore-scripts`.
 
 Alpha, beta and rc tags are versions of the production service at `dotrelay.dev`: every approved
@@ -107,7 +107,8 @@ dist-tag). For the five `@dotrelay/cli-<platform>-<arch>` packages:
    days, which is why `npm-trust-bootstrap` exists. Run it from the Actions tab (CI → Run
    workflow): it publishes a `0.0.0-bootstrap.<run>.<attempt>` placeholder of all six packages
    under the `bootstrap` dist-tag, which validates each `ci.yml` publisher. The next release tag
-   validates the `release.yml` publishers.
+   validates the `release.yml` publishers, so add those within two days before a release is
+   approved. The release job checks all six before it changes anything.
 
 Until every platform package has a trusted publisher for the workflow, `scripts/publish-cli.ts`
 stops at the first package npm rejects. Platform packages published before it stay published; the
