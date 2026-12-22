@@ -392,49 +392,124 @@ export const loadWorkflowSession = async (
     (await hasPendingRotation(options, boundary.environment.projectId))
   )
     pendingActions.push(PENDING_ROTATION_NOTICE);
+  const { projectId } = boundary.environment;
+  const projectEpoch = safeProjectEpoch(boundary.environment.projectEpoch);
+  // Opens this User's envelope for the session's Project and epoch, or
+  // undefined when it is for another one or fails verification.
+  const openEpochEnvelope = async (
+    object: string,
+    masterKey: Uint8Array,
+  ): Promise<Uint8Array | undefined> => {
+    try {
+      const envelope = parseAccountKeyEnvelope(
+        fromBase64(object, "account key envelope"),
+      );
+      if (
+        envelope.projectId === undefined ||
+        bytesToHex(envelope.projectId) !== bytesToHex(uuidToBytes(projectId)) ||
+        envelope.projectEpoch !== projectEpoch
+      )
+        return undefined;
+      return await openAccountKeyEnvelope(envelope, masterKey, {
+        trustedKeys: accountKeyTrustedKeys(
+          boundary,
+          await exportSigningPublicKey(deviceSigningPublicKey),
+        ),
+        context: {
+          serverProfileId: uuidToBytes(options.profile.pin.serverProfileId),
+          userId: bundle.userId,
+          // The envelope's deviceId/userIdentityGeneration are the creator
+          // Device's (signature-authenticated); do not pin them to the opener.
+          envelopeType: envelope.envelopeType,
+          projectId: envelope.projectId,
+          projectEpoch: envelope.projectEpoch,
+        },
+      });
+    } catch {
+      return undefined;
+    }
+  };
+  // Saves an epoch key to the account and returns the key now in force.
+  // Another Device can save one after this session read the boundary: an open
+  // dashboard polls during setup and keys the Project init just created. The
+  // first saved key wins, so a freshly minted key gives way to it. A key this
+  // Device already held is proven ("keep") and never does: swapping it would
+  // lose what it sealed, and a recovered rotation's only copy.
+  const publishEpochKey = async (
+    contentKey: Uint8Array,
+    masterKey: Uint8Array,
+    userId: string,
+    onConflict: "adopt" | "keep",
+  ): Promise<Uint8Array> => {
+    const envelope = await createAccountKeyEnvelope({
+      serverProfileId: options.profile.pin.serverProfileId,
+      userId: uuidToBytes(userId),
+      deviceId: uuidToBytes(deviceId),
+      createdAtMs: Date.now(),
+      accountMasterKey: masterKey,
+      signingPrivateKey: keys.signingPrivateKey,
+      kind: {
+        type: "projectEpochKey",
+        projectId: uuidToBytes(projectId),
+        projectEpoch,
+        contentKey,
+      },
+    });
+    const operationId = crypto.randomUUID();
+    try {
+      await createDeviceAdmin(options, deviceId).post(
+        "/api/v1/account-keys/envelopes",
+        {
+          operationId,
+          objectId: crypto.randomUUID(),
+          object: base64(encodeProtocolObject(envelope.object)),
+          projectId,
+          projectEpoch: String(projectEpoch),
+          ciphertextHash: sha384ToHex(await sha384(envelope.ciphertext)),
+          ciphertextLength: envelope.ciphertext.length,
+        },
+        ["objectId", "idempotent"],
+        { idempotencyKey: operationId },
+      );
+      return contentKey;
+    } catch (error) {
+      if (!(error instanceof CliError) || error.code !== "state_conflict")
+        throw error;
+    }
+    const latest = parseBoundary(
+      await admin.get(
+        `/api/v1/workspace/boundary?environment=${encodeURIComponent(selectedEnvironment)}`,
+        workspaceBoundaryFields,
+      ),
+    );
+    const saved = latest.accountKeyEnvelope
+      ? await openEpochEnvelope(latest.accountKeyEnvelope, masterKey)
+      : undefined;
+    if (!saved)
+      throw new CliError(
+        "conflict",
+        "another device already saved a key for this project epoch to your account, and this device couldn't use it. Run the command again to retry.",
+        {},
+        "account_key_envelope_conflict",
+      );
+    if (onConflict === "keep" && bytesToHex(saved) !== bytesToHex(contentKey))
+      throw new CliError(
+        "conflict",
+        "another device saved a different key for this project epoch to your account. This device kept its own key and shared nothing.",
+        {},
+        "account_key_envelope_conflict",
+      );
+    return saved;
+  };
   if (
     epochKey === undefined &&
     accountMasterKey !== null &&
-    boundary.accountKeyEnvelope !== undefined &&
-    boundary.environment.projectId !== null
-  ) {
-    let envelope: ReturnType<typeof parseAccountKeyEnvelope> | null = null;
-    try {
-      envelope = parseAccountKeyEnvelope(
-        fromBase64(boundary.accountKeyEnvelope, "account key envelope"),
-      );
-    } catch {
-      envelope = null;
-    }
-    if (
-      envelope !== null &&
-      envelope.projectId !== undefined &&
-      bytesToHex(envelope.projectId) ===
-        bytesToHex(uuidToBytes(boundary.environment.projectId)) &&
-      envelope.projectEpoch ===
-        safeProjectEpoch(boundary.environment.projectEpoch)
-    ) {
-      try {
-        const localSigningKey = await exportSigningPublicKey(
-          deviceSigningPublicKey,
-        );
-        epochKey = await openAccountKeyEnvelope(envelope, accountMasterKey, {
-          trustedKeys: accountKeyTrustedKeys(boundary, localSigningKey),
-          context: {
-            serverProfileId: uuidToBytes(options.profile.pin.serverProfileId),
-            userId: bundle.userId,
-            // The envelope's deviceId/userIdentityGeneration are the creator
-            // Device's (signature-authenticated); do not pin them to the opener.
-            envelopeType: envelope.envelopeType,
-            projectId: envelope.projectId,
-            projectEpoch: envelope.projectEpoch,
-          },
-        });
-      } catch {
-        epochKey = undefined;
-      }
-    }
-  }
+    boundary.accountKeyEnvelope !== undefined
+  )
+    epochKey = await openEpochEnvelope(
+      boundary.accountKeyEnvelope,
+      accountMasterKey,
+    );
   // An epoch this installation already holds a key for never gets a new
   // one, whatever the service reports about grants and peers.
   const epochKeyPinned = Object.hasOwn(
@@ -466,49 +541,13 @@ export const loadWorkflowSession = async (
         {},
         "session_invalid",
       );
-    const projectEpoch = safeProjectEpoch(boundary.environment.projectEpoch);
-    epochKey = crypto.getRandomValues(new Uint8Array(32));
-    const envelope = await createAccountKeyEnvelope({
-      serverProfileId: options.profile.pin.serverProfileId,
-      userId: uuidToBytes(userId),
-      deviceId: uuidToBytes(deviceId),
-      createdAtMs: Date.now(),
+    epochKey = await publishEpochKey(
+      crypto.getRandomValues(new Uint8Array(32)),
       accountMasterKey,
-      signingPrivateKey: keys.signingPrivateKey,
-      kind: {
-        type: "projectEpochKey",
-        projectId: uuidToBytes(boundary.environment.projectId),
-        projectEpoch,
-        contentKey: epochKey,
-      },
-    });
-    const operationId = crypto.randomUUID();
-    try {
-      await createDeviceAdmin(options, deviceId).post(
-        "/api/v1/account-keys/envelopes",
-        {
-          operationId,
-          objectId: crypto.randomUUID(),
-          object: base64(encodeProtocolObject(envelope.object)),
-          projectId: boundary.environment.projectId,
-          projectEpoch: String(projectEpoch),
-          ciphertextHash: sha384ToHex(await sha384(envelope.ciphertext)),
-          ciphertextLength: envelope.ciphertext.length,
-        },
-        ["objectId", "idempotent"],
-        { idempotencyKey: operationId },
-      );
-      epochEnvelopePublished = true;
-    } catch (error) {
-      if (error instanceof CliError && error.code === "state_conflict")
-        throw new CliError(
-          "conflict",
-          "another device already saved a key for this project epoch to your account. Run the command again to use that key.",
-          {},
-          "account_key_envelope_conflict",
-        );
-      throw error;
-    }
+      userId,
+      "adopt",
+    );
+    epochEnvelopePublished = true;
   } else if (epochKey === undefined && boundary.epochGrant) {
     epochKey = await openProjectEpochGrant(
       fromBase64(boundary.epochGrant, "project epoch grant"),
@@ -566,39 +605,13 @@ export const loadWorkflowSession = async (
     !epochEnvelopePublished &&
     boundary.environment.projectId &&
     boundary.session.userId
-  ) {
-    const envelope = await createAccountKeyEnvelope({
-      serverProfileId: options.profile.pin.serverProfileId,
-      userId: uuidToBytes(boundary.session.userId),
-      deviceId: uuidToBytes(deviceId),
-      createdAtMs: Date.now(),
+  )
+    await publishEpochKey(
+      epochKey,
       accountMasterKey,
-      signingPrivateKey: keys.signingPrivateKey,
-      kind: {
-        type: "projectEpochKey",
-        projectId: uuidToBytes(boundary.environment.projectId),
-        projectEpoch: safeProjectEpoch(boundary.environment.projectEpoch),
-        contentKey: epochKey,
-      },
-    });
-    const operationId = crypto.randomUUID();
-    await createDeviceAdmin(options, deviceId).post(
-      "/api/v1/account-keys/envelopes",
-      {
-        operationId,
-        objectId: crypto.randomUUID(),
-        object: base64(encodeProtocolObject(envelope.object)),
-        projectId: boundary.environment.projectId,
-        projectEpoch: String(
-          safeProjectEpoch(boundary.environment.projectEpoch),
-        ),
-        ciphertextHash: sha384ToHex(await sha384(envelope.ciphertext)),
-        ciphertextLength: envelope.ciphertext.length,
-      },
-      ["objectId", "idempotent"],
-      { idempotencyKey: operationId },
+      boundary.session.userId,
+      "keep",
     );
-  }
   if (recoveredRotationKey && boundary.environment.projectId) {
     if (accountMasterKey === null)
       await grantRecoveredKeyToSelf({

@@ -26,6 +26,7 @@ import {
   generateRecoveryCode,
   openAccountKeyTransfer,
   parseAccountKeyTransfer,
+  projectEpochKeyCommitment,
   resetMemoryCredentialStore,
 } from "@dotrelay/client";
 import {
@@ -53,6 +54,7 @@ import {
   consumeDisplayedRecoveryCode,
   PENDING_RECOVERY_CODE_SERVICE,
 } from "./workflow-account-key";
+import { loadAccountTrustPins } from "./workflow-account-trust";
 import { missingProjectKeyNotice } from "./workflow-session";
 
 const profile = {
@@ -149,7 +151,7 @@ const accountKeyFixture = async (
     const envelope = await createAccountKeyEnvelope({
       serverProfileId: profile.pin.serverProfileId,
       userId: uuidToBytes(ids.user),
-      deviceId: uuidToBytes(ids.device),
+      deviceId: uuidToBytes(bootstrap.deviceId),
       createdAtMs: Date.now(),
       accountMasterKey,
       signingPrivateKey,
@@ -5873,6 +5875,147 @@ describe("protected CLI workflows", () => {
     expect(
       service.publishedEnvelopes().filter((id) => id.startsWith("project:")),
     ).toHaveLength(1);
+  });
+
+  // Another Device of this account, such as an open dashboard, saves its key
+  // between this session's boundary read and its own publish: the first
+  // boundary carries no envelope, and the publish conflicts.
+  const runAgainstSavedKey = async (
+    savedKey: Uint8Array,
+    grantKey?: Uint8Array,
+  ) => {
+    const amk = generateAccountMasterKey();
+    const bootstrap = await createDeviceBootstrap({
+      pin: profile.pin,
+      userId: ids.user,
+      deviceId: ids.device,
+    });
+    const other = await createDeviceBootstrap({
+      pin: profile.pin,
+      userId: ids.user,
+      deviceId: ids.approver,
+    });
+    const fixture = await accountKeyFixture(other, {
+      accountMasterKey: amk,
+      projectEpochKey: savedKey,
+    });
+    const publicKey = bootstrap.keyMaterial.encryptionPublicKey;
+    if (!publicKey) throw new Error("Device public key missing");
+    const grant = grantKey
+      ? await createProjectEpochGrantBootstrap({
+          serverProfileId: profile.pin.serverProfileId,
+          teamId: ids.team,
+          projectId: ids.project,
+          projectEpoch: 1,
+          senderDeviceId: ids.device,
+          recipientDeviceId: ids.device,
+          recipientX25519PublicKey: bootstrap.x25519PublicKey,
+          recipientEncryptionPublicKey: publicKey,
+          signingPrivateKey: bootstrap.keyMaterial.signingPrivateKey,
+          plaintextKey: grantKey,
+        })
+      : undefined;
+    const runtime = await setup({
+      bootstrap,
+      accountMasterKey: amk,
+      grantsReady: grant !== undefined,
+      ...(grant
+        ? { epochGrant: Buffer.from(grant.canonicalBytes).toString("base64") }
+        : {}),
+      peerDevices: [
+        {
+          id: other.deviceId,
+          encryptionPublicKey: bytesToHex(other.x25519PublicKey),
+          signingPublicKey: bytesToHex(other.ed25519PublicKey),
+          hasEpochGrant: false,
+        } as never,
+      ],
+    });
+    const service = accountKeyService(runtime.admin);
+    let conflicts = 0;
+    const requests: string[] = [];
+    const admin: StrictJsonClient = {
+      get: async (path, fields) => {
+        const body = await service.admin.get(path, fields);
+        return conflicts > 0 && path.startsWith("/api/v1/workspace/boundary")
+          ? { ...body, accountKeyEnvelope: fixture.envelopeObject }
+          : body;
+      },
+      post: async (path, body, fields, options) => {
+        if (path === "/api/v1/account-keys/envelopes" && body.projectId) {
+          conflicts += 1;
+          throw new CliError("conflict", "conflict", {}, "state_conflict");
+        }
+        return service.admin.post(path, body, fields, options);
+      },
+    };
+    const result = await run(
+      [
+        "history",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--no-input",
+        "--json",
+      ],
+      {
+        ...runtime,
+        admin,
+        fetch: async (input, init) => {
+          requests.push(
+            new URL(new Request(input as never, init).url).pathname,
+          );
+          return runtime.fetch(input, init);
+        },
+      },
+    );
+    expect(conflicts).toBe(1);
+    const pins = await loadAccountTrustPins({
+      profile,
+      stateDirectory: runtime.stateDirectory,
+    } as Parameters<typeof loadAccountTrustPins>[0]);
+    return {
+      result,
+      requests,
+      pinned: pins.projects?.[ids.project]?.keys["1"],
+      commitment: await projectEpochKeyCommitment({
+        serverProfileId: profile.pin.serverProfileId,
+        projectId: ids.project,
+        epoch: 1,
+        key: savedKey,
+      }),
+    };
+  };
+
+  test("a Device minting an epoch key adopts the one another Device saved first", async () => {
+    const { result, pinned, commitment } = await runAgainstSavedKey(
+      crypto.getRandomValues(new Uint8Array(32)),
+    );
+    expect(result.exitCode).toBe(0);
+    expect(pinned).toBe(commitment);
+  });
+
+  test("a Device holding the epoch key continues when another Device saved the same one", async () => {
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const { result, pinned, commitment } = await runAgainstSavedKey(key, key);
+    expect(result.exitCode).toBe(0);
+    expect(pinned).toBe(commitment);
+  });
+
+  test("a Device holding the epoch key never swaps it for a different saved one", async () => {
+    const { result, pinned, requests } = await runAgainstSavedKey(
+      crypto.getRandomValues(new Uint8Array(32)),
+      crypto.getRandomValues(new Uint8Array(32)),
+    );
+    expect(result.exitCode).toBe(4);
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      code: "account_key_envelope_conflict",
+      detail: expect.stringContaining("different key"),
+    });
+    expect(pinned).toBeUndefined();
+    // It stops before sharing either key with the peer Device.
+    expect(requests).toEqual([]);
   });
 
   test("an unlocked Device with an older grant publishes its existing key for recovery", async () => {

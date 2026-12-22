@@ -15,7 +15,7 @@
     "db:migrate-check": "bun ../../scripts/check-migrations.ts"
   },
   "dependencies": {
-    "@better-auth/prisma-adapter": "1.7.7",
+    "@better-auth/prisma-adapter": "1.7.16",
     "@dotrelay/contracts": "workspace:*",
     "@prisma/adapter-pg": "7.9.1",
     "@prisma/client": "7.9.1"
