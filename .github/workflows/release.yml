@@ -240,7 +240,7 @@ jobs:
       - run: bun run package:cli:npm --all
       # The package test installs the packed tarballs with npm 11, as publish
       # does.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
       - run: bun scripts/test-cli-package.ts
@@ -333,7 +333,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       # Trusted publishing (OIDC) needs npm 11.5.1+ on Node 22.14+.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
       - name: check npm accepts this workflow for every package
@@ -350,7 +350,7 @@ jobs:
           SERVER_PROFILE_ID: ${{ vars.SERVER_PROFILE_ID }}
         run: bash scripts/deploy-hosted.sh check
       # A draft until everything below succeeds, so a failed upload stops here.
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3
         with:
           draft: true
           files: |
