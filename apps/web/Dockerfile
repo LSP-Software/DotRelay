@@ -18,7 +18,7 @@ RUN test "$(bun --revision)" = "1.5.0+9749a871a" && bun install --frozen-lockfil
 RUN bun run --cwd apps/web build
 
 # Runtime: Next.js standalone output is a plain Node process.
-FROM node@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996
+FROM node@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21
 
 # The profile declaration travels with the image so the server-side boundary
 # route resolves the same Server Profile the client bundle was built with,
