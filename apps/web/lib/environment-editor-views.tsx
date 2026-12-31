@@ -657,7 +657,7 @@ export const VariableRow = ({
             id={`value-${variable.id}`}
             masked={!revealed}
             readOnly={!canEdit}
-            onChange={(event) => onValueChange(event.target.value)}
+            onValueChange={onValueChange}
             placeholder={variable.value === null ? "" : "Empty"}
             spellCheck={false}
             type={revealed ? "text" : "password"}
@@ -844,9 +844,7 @@ export const AddVariableDialog = ({
                 data-1p-ignore
                 data-lpignore="true"
                 id="new-variable-value"
-                onChange={(event) =>
-                  onDraftChange({ ...draft, value: event.target.value })
-                }
+                onValueChange={(value) => onDraftChange({ ...draft, value })}
                 placeholder="Leave blank for an empty value"
                 spellCheck={false}
                 type={valueRevealed ? "text" : "password"}
