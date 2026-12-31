@@ -1,6 +1,14 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { hostname } from "node:os";
+import { PassThrough, Writable } from "node:stream";
 import {
   accountFingerprint,
   deviceKeyFingerprint,
@@ -33,6 +41,7 @@ import {
   bytesToUuid,
   createProblem,
   encodeProtocolObject,
+  decodeSyncPage,
   encodeSyncPage,
   exportSigningPublicKey,
   generateEncryptionKeyPair,
@@ -57,6 +66,10 @@ import {
 } from "./workflow-account-key";
 import { loadAccountTrustPins } from "./workflow-account-trust";
 import { missingProjectKeyNotice } from "./workflow-session";
+
+// Each run has a directory of its own, so two runs of this file at once can't
+// read or delete each other's state.
+const runDirectory = `${import.meta.dir}/.tmp-${crypto.randomUUID().slice(0, 8)}`;
 
 const profile = {
   name: "relay",
@@ -488,7 +501,7 @@ const setup = async (
   createdEnvironments: string[];
 }> => {
   const { mkdir } = await import("node:fs/promises");
-  const stateDirectory = `${import.meta.dir}/.tmp-workflow-state-${crypto.randomUUID()}`;
+  const stateDirectory = `${runDirectory}/state-${crypto.randomUUID()}`;
   await mkdir(stateDirectory, { recursive: true });
   const profilePath = `${stateDirectory}/profile.json`;
   await Bun.write(
@@ -591,8 +604,20 @@ const setup = async (
   };
   const stagedObjects = new Map<string, Uint8Array>();
   let revisions: SyncPageWire["revisions"] = options.revisions ?? [];
-  const syncPage = () => {
+  // Serves at most 256 objects in each page, whole Revisions only, as the
+  // service does.
+  const syncPage = (cursor?: string) => {
     const previous = revisions.at(-1);
+    const start = cursor
+      ? revisions.findIndex((revision) => revision.id === cursor) + 1
+      : 0;
+    let end = start;
+    let objects = 0;
+    for (const revision of revisions.slice(start)) {
+      objects += revision.objects.length;
+      if (end > start && objects > 256) break;
+      end += 1;
+    }
     return encodeSyncPage({
       environmentId: ids.environment,
       trustedRevisionId: ids.environment,
@@ -606,8 +631,9 @@ const setup = async (
           revision.projectEpoch > highest ? revision.projectEpoch : highest,
         1n,
       ),
-      revisions,
-      nextCursor: null,
+      revisions: revisions.slice(start, end),
+      nextCursor:
+        end < revisions.length ? (revisions[end - 1]?.id ?? null) : null,
     });
   };
   const fetcher: FetchFunction = async (
@@ -616,7 +642,12 @@ const setup = async (
   ): Promise<Response> => {
     const request = new Request(input as never, init);
     const path = new URL(request.url).pathname;
-    if (path.endsWith("/sync")) return new Response(syncPage());
+    if (path.endsWith("/sync")) {
+      const body = (await request.json().catch(() => ({}))) as {
+        pagination?: { cursor?: string };
+      };
+      return new Response(syncPage(body.pagination?.cursor));
+    }
     if (path.endsWith("/begin"))
       return Response.json({
         operationId: crypto.randomUUID(),
@@ -661,6 +692,14 @@ const setup = async (
           { status: 400 },
         );
       const previous = revisions.at(-1);
+      // Some tests script a newer /sync page than this history, so only a
+      // head this history has moved past is stale.
+      if (
+        revisions
+          .slice(0, -1)
+          .some((candidate) => candidate.id === body.expectedHeadId)
+      )
+        return Response.json(createProblem("stale_head"), { status: 409 });
       // Mirror the database revisions_parent_shape_check and the API's
       // genesis_exists guard so a permissive fake can never hide a mutation
       // that the real Server Profile would reject.
@@ -726,36 +765,21 @@ const setup = async (
 // R10: the packaged CLI never takes the Recovery Code in argv, so these
 // tests hand it over through a 0600 file, exactly like an automation caller.
 const writeCodeFile = async (code: string, name: string): Promise<string> => {
-  const path = `${import.meta.dir}/.tmp-workflow-code-${name}`;
+  const path = `${runDirectory}/code-${name}`;
   await writeFile(path, code, { mode: 0o600 });
   await chmod(path, 0o600);
   return path;
 };
 
+beforeEach(async () => {
+  await mkdir(runDirectory, { recursive: true });
+});
+
 afterEach(async () => {
   // The in-memory credential store is process-wide, so clear it to keep a
   // stored Account Master Key (or wrapping secret) from leaking across tests.
   resetMemoryCredentialStore();
-  const { readdir, rm, unlink } = await import("node:fs/promises");
-  for (const file of [
-    ".tmp-workflow-input",
-    ".tmp-workflow-input.previous",
-    ".tmp-workflow-output",
-    ".tmp-workflow-output.previous",
-  ])
-    await unlink(`${import.meta.dir}/${file}`).catch(() => undefined);
-  for (const file of await readdir(import.meta.dir))
-    if (
-      file.startsWith(".tmp-workflow-code-") ||
-      file.startsWith(".tmp-workflow-git-") ||
-      file.startsWith(".tmp-workflow-link-") ||
-      file.startsWith(".tmp-workflow-profile-") ||
-      file.startsWith(".tmp-workflow-state-") ||
-      file.startsWith("head-") ||
-      ((file.startsWith("device-") || file.startsWith("enrollment-")) &&
-        file.endsWith(".json"))
-    )
-      await rm(`${import.meta.dir}/${file}`, { recursive: true, force: true });
+  await rm(runDirectory, { recursive: true, force: true });
 });
 
 describe("protected CLI workflows", () => {
@@ -894,7 +918,7 @@ describe("protected CLI workflows", () => {
         projectId: ids.project,
       }),
     );
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const boundaryRequests: string[] = [];
     const admin = {
@@ -1499,7 +1523,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1544,7 +1568,7 @@ describe("protected CLI workflows", () => {
         ),
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://updated\n");
     const pushed = await run(
       [
@@ -1573,7 +1597,7 @@ describe("protected CLI workflows", () => {
     const runtime = await setup({
       finalizeProblem: "authored_at_out_of_range",
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1620,7 +1644,7 @@ describe("protected CLI workflows", () => {
 
   test("stages and finalizes an encrypted genesis publication", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const result = await run(
       [
@@ -1644,7 +1668,7 @@ describe("protected CLI workflows", () => {
 
   test("push into an empty Environment publishes exactly one genesis Revision", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1688,7 +1712,7 @@ describe("protected CLI workflows", () => {
 
   test("retrying push after a published genesis resolves the head without a second Revision", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const publishArgs = [
       "push",
@@ -1733,7 +1757,7 @@ describe("protected CLI workflows", () => {
 
   test("retrying push with changed content after a published genesis publishes an update against the verified head", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const publishArgs = [
       "push",
@@ -1862,7 +1886,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://seeded\nNEW_TOKEN=fresh\n");
     const initialized = await run(
       [
@@ -1925,8 +1949,8 @@ describe("protected CLI workflows", () => {
 
   test("init persists the Environment it created for later invocations", async () => {
     const runtime = await setup({ withoutBoundaryEnvironment: true });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
-    const contextPath = `${import.meta.dir}/.tmp-workflow-state-context-${crypto.randomUUID()}`;
+    const input = `${runDirectory}/input`;
+    const contextPath = `${runDirectory}/state-context-${crypto.randomUUID()}`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const result = await run(
       [
@@ -1960,7 +1984,7 @@ describe("protected CLI workflows", () => {
 
   test("classifies and confirms genesis publication from the terminal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const terminalInput = new PassThrough();
     const terminalOutput = new PassThrough();
@@ -1998,7 +2022,7 @@ describe("protected CLI workflows", () => {
 
   test("toggles Variable ownership from the classification board", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const terminalInput = new PassThrough();
     const terminalOutput = new PassThrough();
@@ -2032,7 +2056,7 @@ describe("protected CLI workflows", () => {
 
   test("push keeps existing Variable ownership and only classifies new names", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2090,7 +2114,7 @@ describe("protected CLI workflows", () => {
 
   test("push of existing Variables does not require --classify under --no-input", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2130,7 +2154,7 @@ describe("protected CLI workflows", () => {
 
   test("push still requires --classify for new Variables under --no-input", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2170,7 +2194,7 @@ describe("protected CLI workflows", () => {
 
   test("diffs local dotenv names against the Environment without Values", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "KEEP=same\nCHANGED=prev\nGONE=old\n");
     const initialized = await run(
       [
@@ -2226,7 +2250,7 @@ describe("protected CLI workflows", () => {
 
   test("diff human output masks Values until --reveal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "KEEP=same\nCHANGED=prev\nGONE=old\n");
     const initialized = await run(
       [
@@ -2304,7 +2328,7 @@ describe("protected CLI workflows", () => {
         "--environment",
         ids.environment,
         "--from",
-        `${import.meta.dir}/.tmp-workflow-missing`,
+        `${runDirectory}/missing`,
         "--no-input",
         "--json",
       ],
@@ -2334,7 +2358,7 @@ describe("protected CLI workflows", () => {
 
   test("push confirmation describes the changed Variable instead of the live count", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2386,7 +2410,7 @@ describe("protected CLI workflows", () => {
 
   test("push --reveal shows plaintext Values only in that confirmation", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2469,7 +2493,7 @@ describe("protected CLI workflows", () => {
 
   test("a declined or failed publication leaks no Values even with --debug", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     await run(
       [
@@ -2515,7 +2539,7 @@ describe("protected CLI workflows", () => {
 
   test("push confirmation lists added and removed Variables", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2569,7 +2593,7 @@ describe("protected CLI workflows", () => {
 
   test("pull confirmation masks the Values that will replace the local file", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2625,7 +2649,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --reveal shows plaintext Values in the replacement confirmation", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2679,7 +2703,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --stdout --reveal decline leaks no Values through the error", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2725,7 +2749,7 @@ describe("protected CLI workflows", () => {
 
   test("pull reports no changes when the local file already matches", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2774,7 +2798,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input retains a differing existing file without --force", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2830,7 +2854,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input --force replaces the file and retains the prior copy", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2903,8 +2927,8 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input stays smooth for new files and matching files", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2964,8 +2988,8 @@ describe("protected CLI workflows", () => {
 
   test("pull warns when a process-control Variable first appears in the file", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(
       input,
       "DATABASE_URL=postgres://secret\nNODE_OPTIONS=--require=./x.js\n",
@@ -3020,8 +3044,8 @@ describe("protected CLI workflows", () => {
 
   test("pull keeps a Value the file single-quoted literal", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "TOKEN='pa$word'\nREF=${HOME}/x\n");
     const initialized = await run(
       [
@@ -3067,9 +3091,9 @@ describe("protected CLI workflows", () => {
 
   test("pull through a symlinked output names the file it writes", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
-    const target = `${import.meta.dir}/.tmp-workflow-link-target-${crypto.randomUUID()}`;
-    const link = `${import.meta.dir}/.tmp-workflow-link-${crypto.randomUUID()}`;
+    const input = `${runDirectory}/input`;
+    const target = `${runDirectory}/link-target-${crypto.randomUUID()}`;
+    const link = `${runDirectory}/link-${crypto.randomUUID()}`;
     try {
       await Bun.write(input, "DATABASE_URL=postgres://secret\n");
       const initialized = await run(
@@ -3121,7 +3145,7 @@ describe("protected CLI workflows", () => {
 
   test("interactive pull replacement retains a recoverable prior file", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3191,12 +3215,9 @@ describe("protected CLI workflows", () => {
 
   test("pull establishes a repository-local Git exclusion for an untracked output", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const gitDirectory = `${gitRoot}/.git`;
       const output = `${gitRoot}/.env`;
       const probe: GitTrackingProbe = async (path) => {
@@ -3255,17 +3276,14 @@ describe("protected CLI workflows", () => {
 
   test("pull reports an already-established local Git exclusion as present", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
         `${gitRoot}/.git/info/exclude`,
         "/.env\n/..env.*.tmp\n/.env.previous\n/..env.previous.*.tmp\n/.env.previous.1\n/..env.previous.1.*.tmp\n/.env.previous.2\n/..env.previous.2.*.tmp\n",
       );
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
@@ -3309,7 +3327,7 @@ describe("protected CLI workflows", () => {
 
   test("pull refuses a Git-tracked output and offers untrack or an alternate path", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3377,7 +3395,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input --force still refuses a Git-tracked output", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -3428,12 +3446,9 @@ describe("protected CLI workflows", () => {
 
   test("pull writes to a Git-ignored output and reports it as present", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
@@ -3476,12 +3491,9 @@ describe("protected CLI workflows", () => {
 
   test("pull skips the Git exposure check for output outside a repository", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       const result = await run(
         [
@@ -3513,7 +3525,7 @@ describe("protected CLI workflows", () => {
 
   test("push keeps a Variable this file published before a pull recorded it", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3574,7 +3586,7 @@ describe("protected CLI workflows", () => {
 
   test("push --no-input --force publishes the removal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3736,7 +3748,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=abc123x\n");
     // A hand-written file with no pulled baseline replaces an existing
     // Value, which --no-input approves only with --force.
@@ -3899,7 +3911,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=abc123x\n");
     // A hand-written file with no pulled baseline replaces an existing
     // Value, which --no-input approves only with --force.
@@ -4393,7 +4405,7 @@ describe("protected CLI workflows", () => {
 
   test("completes a Device enrollment from a protected handoff", async () => {
     const runtime = await setup();
-    const requestPath = `${import.meta.dir}/.tmp-enrollment-request`;
+    const requestPath = `${runDirectory}/.tmp-enrollment-request`;
     const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
     const admin: StrictJsonClient = {
       get: runtime.admin.get,
@@ -6206,6 +6218,81 @@ describe("peer grant provisioning during ordinary reads", () => {
     expect(scripted.calls).toHaveLength(0);
   });
 
+  test("a pull shares more Variables than one Revision holds with your other Devices", async () => {
+    const bootstrap = await createDeviceBootstrap({
+      pin: profile.pin,
+      userId: ids.user,
+      deviceId: ids.device,
+    });
+    // Without a Project key, every Value is sealed to this Device alone.
+    const alone = await setup({ bootstrap });
+    const input = `${alone.stateDirectory}/large.env`;
+    const names = Array.from({ length: 130 }, (_, index) => `VAR_${index}`);
+    await Bun.write(input, names.map((name) => `${name}=1\n`).join(""));
+    const target = [
+      "--profile",
+      "relay",
+      "--environment",
+      ids.environment,
+      "--no-input",
+    ];
+    const pushed = await run(
+      [
+        "push",
+        ...target,
+        "--from",
+        input,
+        "--json",
+        ...names.flatMap((name) => ["--classify", `${name}=shared`]),
+      ],
+      { ...alone, gitTrackingProbe: gitOutside },
+    );
+    expect(pushed.stderr).toBe("");
+    const revisions: SyncPageWire["revisions"][number][] = [];
+    let cursor: string | null = null;
+    do {
+      const response = await alone.fetch(
+        `${profile.pin.origin}/api/v1/environments/${ids.environment}/sync`,
+        {
+          method: "POST",
+          body: JSON.stringify({ pagination: cursor ? { cursor } : {} }),
+        },
+      );
+      const page = decodeSyncPage(new Uint8Array(await response.arrayBuffer()));
+      revisions.push(...page.revisions);
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    const runtime = await setupWithAccount({
+      bootstrap,
+      epochGrant: await sealEpochGrant(
+        bootstrap,
+        crypto.getRandomValues(new Uint8Array(32)),
+      ),
+      peerDevices: [await makePeer(true)],
+      revisions,
+    });
+    let finalized = 0;
+    const pull = () =>
+      run(["pull", ...target, "--stdout"], {
+        ...runtime,
+        fetch: async (url, init) => {
+          const request = new Request(url as never, init);
+          if (new URL(request.url).pathname.endsWith("/finalize"))
+            finalized += 1;
+          return runtime.fetch(request);
+        },
+      });
+    const shared = await pull();
+    expect(shared.stderr).toBe("");
+    expect(shared.stdout.trim().split("\n")).toHaveLength(130);
+    expect(finalized).toBe(3);
+    // Everything is readable with the Project key now, so nothing is resent.
+    const again = await pull();
+    expect(again.stderr).toBe("");
+    expect(finalized).toBe(3);
+  }, 60_000);
+
   test("a rejected peer provisioning leaves the verified read intact", async () => {
     const bootstrap = await createDeviceBootstrap({
       pin: profile.pin,
@@ -6419,7 +6506,7 @@ describe("peer grant provisioning during ordinary reads", () => {
         "--environment",
         ids.environment,
         "--output",
-        `${import.meta.dir}/.tmp-workflow-output`,
+        `${runDirectory}/output`,
         "--no-input",
         "--json",
       ],
@@ -6445,7 +6532,7 @@ describe("peer grant provisioning during ordinary reads", () => {
         "--environment",
         ids.environment,
         "--output",
-        `${import.meta.dir}/.tmp-workflow-output`,
+        `${runDirectory}/output`,
         "--no-input",
         "--json",
       ],
@@ -7305,7 +7392,7 @@ describe("pull against an unreadable Manifest", () => {
         sharedValueSecret: laneKey,
       },
     );
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
+    const output = `${runDirectory}/output`;
     await Bun.write(output, "DATABASE_URL=postgres://local\n");
     const runtime = await setup({
       bootstrap,
@@ -7440,7 +7527,7 @@ describe("pull against an unreadable Manifest", () => {
       first.request.revision.id,
       firstWire.digest,
     );
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
+    const output = `${runDirectory}/output`;
     // No local file yet: the first pull exports the verified older Value.
     const runtime = await setup({
       bootstrap,
@@ -7588,6 +7675,386 @@ describe("pull against an unreadable Manifest", () => {
     expect(String(diagnostic.detail)).toContain("device enroll");
     expect(result.stdout).not.toContain("actor-secret");
   });
+});
+
+describe("pushes too large for one Revision", () => {
+  const names = (count: number) =>
+    Array.from({ length: count }, (_, index) => `VAR_${index}`);
+  const dotenv = (
+    count: number,
+    changed: Readonly<Record<string, string>> = {},
+  ) =>
+    Object.entries({
+      ...Object.fromEntries(
+        names(count).map((name) => [name, `${name}-value`]),
+      ),
+      ...changed,
+    })
+      .map(([name, value]) => `${name}=${value}\n`)
+      .join("");
+
+  // The service answers a repeated finalize with the first one's result.
+  const committed = new Map<string, Response>();
+
+  // The service's own limit: 256 objects for each operation, the command
+  // included.
+  const withStagingQuota = (
+    fetcher: FetchFunction,
+    before: (
+      step: "begin" | "finalize",
+      finalized: number,
+    ) => Promise<Response | "lose the reply" | undefined> = () =>
+      Promise.resolve(undefined),
+    // Objects an interrupted push left behind.
+    leftover = 0,
+  ) => {
+    let staged = 0;
+    let finalized = 0;
+    let offline = false;
+    const fetch: FetchFunction = async (input, init) => {
+      const request = new Request(input as never, init);
+      const { pathname } = new URL(request.url);
+      if (pathname.endsWith("/begin")) {
+        await before("begin", finalized);
+        staged = leftover + 1;
+      }
+      if (pathname.includes("/staging/")) {
+        staged += 1;
+        if (staged > 256)
+          return Response.json(createProblem("payload_too_large"), {
+            status: 413,
+          });
+      }
+      if (pathname.endsWith("/finalize")) {
+        if (offline) throw new TypeError("connection lost");
+        const repeated = committed.get(pathname);
+        if (repeated) return repeated.clone();
+        const answer = await before("finalize", finalized);
+        if (answer === "lose the reply") {
+          offline = true;
+          committed.set(pathname, await fetcher(request));
+          throw new TypeError("connection lost");
+        }
+        if (answer) return answer;
+        finalized += 1;
+      }
+      return fetcher(request);
+    };
+    return fetch;
+  };
+
+  const push = async (
+    runtime: Awaited<ReturnType<typeof setup>>,
+    source: string,
+    fetch: FetchFunction,
+    extra: readonly string[] = ["--json"],
+    file = "large.env",
+  ) => {
+    const input = `${runtime.stateDirectory}/${file}`;
+    await Bun.write(input, source);
+    return run(
+      [
+        "push",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--from",
+        input,
+        ...source
+          .trim()
+          .split("\n")
+          .flatMap((line) => ["--classify", `${line.split("=")[0]}=shared`]),
+        "--no-input",
+        ...extra,
+      ],
+      { ...runtime, fetch, gitTrackingProbe: gitOutside },
+    );
+  };
+
+  const published = async (runtime: Awaited<ReturnType<typeof setup>>) => {
+    const exported = await run(
+      [
+        "export",
+        "--format",
+        "json",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+      ],
+      runtime,
+    );
+    expect(exported.stderr).toBe("");
+    return JSON.parse(exported.stdout) as Record<string, string>;
+  };
+
+  for (const { count, revisions } of [
+    { count: 126, revisions: 1 },
+    { count: 127, revisions: 3 },
+    { count: 300, revisions: 5 },
+  ])
+    test(`publishes ${count} Variables in ${revisions === 1 ? "one Revision" : `${revisions} Revisions`}`, async () => {
+      const runtime = await setup();
+      const pushed = await push(
+        runtime,
+        dotenv(count),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(pushed.stderr).toBe("");
+      const report = JSON.parse(pushed.stdout);
+      expect(report).toMatchObject({ message: "Published", lanes: count * 2 });
+      if (revisions === 1) expect(report.revisions).toBeUndefined();
+      else {
+        expect(report.revisions).toHaveLength(revisions);
+        expect(report.revision).toBe(report.revisions.at(-1));
+      }
+      const values = await published(runtime);
+      expect(Object.keys(values)).toHaveLength(count);
+      expect(values[`VAR_${count - 1}`]).toBe(`VAR_${count - 1}-value`);
+    }, 60_000);
+
+  test("says what a split push is doing", async () => {
+    const runtime = await setup();
+    let written = "";
+    const output = new Writable({
+      write: (chunk, _encoding, done) => {
+        written += String(chunk);
+        done();
+      },
+    });
+    const pushed = await push(
+      {
+        ...runtime,
+        terminal: { input: new PassThrough(), output },
+      } as never,
+      dotenv(127),
+      withStagingQuota(runtime.fetch),
+      [],
+    );
+    expect(pushed.exitCode).toBe(0);
+    const text = written.replace(/\s+/g, " ");
+    expect(text).toContain("127 changes don't fit in one revision");
+    expect(text).toContain("Published 62 of 127 changes");
+    expect(text).toContain("Published 127 of 127 changes");
+    expect(pushed.stdout).toContain("in 3 revisions");
+  }, 60_000);
+
+  test("a push interrupted after its first Revision finishes when run again", async () => {
+    const runtime = await setup();
+    const source = dotenv(127);
+    const interrupted = await push(
+      runtime,
+      source,
+      withStagingQuota(runtime.fetch, async (step, finalized) =>
+        step === "finalize" && finalized === 1
+          ? Response.json(createProblem("state_conflict"), { status: 409 })
+          : undefined,
+      ),
+    );
+    expect(interrupted.exitCode).not.toBe(0);
+    const diagnostic = JSON.parse(interrupted.stderr);
+    expect(diagnostic).toMatchObject({
+      code: "state_conflict",
+      changedCount: 62,
+    });
+    expect(diagnostic.detail).toContain(
+      "62 of 127 changes are published and saved",
+    );
+    expect(diagnostic.detail).toContain("Run the same command again");
+    expect(Object.keys(await published(runtime))).toHaveLength(62);
+
+    const finished = await push(
+      runtime,
+      source,
+      withStagingQuota(runtime.fetch),
+    );
+    expect(finished.stderr).toBe("");
+    // Only the rest is sent, and it fits one Revision.
+    const report = JSON.parse(finished.stdout);
+    expect(report).toMatchObject({ message: "Published", lanes: 130 });
+    expect(report.revisions).toBeUndefined();
+    expect(Object.keys(await published(runtime))).toHaveLength(127);
+  }, 60_000);
+
+  for (const { lost, saved } of [
+    { lost: 0, saved: "Not all of the 127 changes are published" },
+    { lost: 1, saved: "62 of 127 changes are published and saved" },
+  ])
+    test(`a lost reply for Revision ${lost + 1} is not a success, and the next push publishes the rest`, async () => {
+      const runtime = await setup();
+      const interrupted = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch, async (step, finalized) =>
+          step === "finalize" && finalized === lost
+            ? "lose the reply"
+            : undefined,
+        ),
+      );
+      expect(interrupted.exitCode).not.toBe(0);
+      expect(interrupted.stdout).toBe("");
+      const diagnostic = JSON.parse(interrupted.stderr);
+      expect(diagnostic.code).toBe("publication_uncertain");
+      expect(diagnostic.detail).toContain(saved);
+      expect(diagnostic.detail).toContain("Run the same command again");
+
+      const finished = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(finished.stderr).toBe("");
+      // The lost Revision was saved, so only what follows it is sent.
+      expect(JSON.parse(finished.stdout)).toMatchObject({
+        message: "Published",
+        lanes: (127 - 62 * (lost + 1)) * 2,
+      });
+      expect(Object.keys(await published(runtime))).toHaveLength(127);
+      const unchanged = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
+    }, 60_000);
+
+  test("says to try again first when another push fills the staging room", async () => {
+    const runtime = await setup();
+    const blocked = await push(
+      runtime,
+      dotenv(1),
+      withStagingQuota(runtime.fetch, undefined, 255),
+    );
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stdout).toBe("");
+    const diagnostic = JSON.parse(blocked.stderr);
+    expect(diagnostic.code).toBe("payload_too_large");
+    // Two Devices pushing at once meet this too, and a retry then works.
+    expect(diagnostic.detail).toContain("nothing was published");
+    expect(diagnostic.detail).toContain(
+      "It may be running right now on another device, so wait for it, then run the same command again. If that keeps failing",
+    );
+    expect(diagnostic.detail).toContain("within 24 hours");
+  }, 60_000);
+
+  test("a push cancels what a killed push of this Device left behind", async () => {
+    const runtime = await setup();
+    const uploads = `${runtime.stateDirectory}/uploads-${ids.device}`;
+    const records: string[] = [];
+    const first = await push(
+      runtime,
+      dotenv(1),
+      withStagingQuota(runtime.fetch, async (step) => {
+        if (step === "finalize") records.push(...(await readdir(uploads)));
+        return undefined;
+      }),
+    );
+    expect(first.stderr).toBe("");
+    expect(records).toHaveLength(1);
+    expect(await readdir(uploads)).toEqual([]);
+
+    const gone = Bun.spawn(["true"]);
+    await gone.exited;
+    const killed = crypto.randomUUID();
+    const running = crypto.randomUUID();
+    for (const [operationId, pid] of [
+      [killed, gone.pid],
+      [running, process.pid],
+    ] as const)
+      await Bun.write(
+        `${uploads}/${operationId}.json`,
+        JSON.stringify({ host: hostname(), pid }),
+      );
+    const cancelled: string[] = [];
+    // The killed push holds 255 objects until its upload is cancelled.
+    const full = withStagingQuota(runtime.fetch, undefined, 255);
+    const free = withStagingQuota(runtime.fetch);
+    const second = await push(runtime, dotenv(2), async (input, init) => {
+      const request = new Request(input as never, init);
+      if (request.method !== "DELETE")
+        return (cancelled.length > 0 ? free : full)(request);
+      cancelled.push(new URL(request.url).pathname.split("/").at(-1) ?? "");
+      return new Response(null, { status: 204 });
+    });
+    expect(second.stderr).toBe("");
+    expect(JSON.parse(second.stdout).message).toBe("Published");
+    // An upload another push is still using is left alone.
+    expect(cancelled).toEqual([killed]);
+    expect(await readdir(uploads)).toEqual([`${running}.json`]);
+  }, 60_000);
+
+  test("publishes in smaller Revisions when an interrupted push takes half the room", async () => {
+    const runtime = await setup();
+    let written = "";
+    const output = new Writable({
+      write: (chunk, _encoding, done) => {
+        written += String(chunk);
+        done();
+      },
+    });
+    const pushed = await push(
+      {
+        ...runtime,
+        terminal: { input: new PassThrough(), output },
+      } as never,
+      dotenv(126),
+      withStagingQuota(runtime.fetch, undefined, 128),
+      [],
+    );
+    expect(pushed.exitCode).toBe(0);
+    expect(written.replace(/[\s│]+/g, " ")).toContain(
+      "published in smaller revisions",
+    );
+    expect(pushed.stdout).toContain("in 3 revisions");
+    expect(Object.keys(await published(runtime))).toHaveLength(126);
+  }, 60_000);
+
+  test("a teammate's Revision partway stops the rest and is kept", async () => {
+    const runtime = await setup();
+    const theirs = `${dotenv(62, { VAR_0: "theirs" })}TEAM=1\n`;
+    const interrupted = await push(
+      runtime,
+      dotenv(127, { VAR_0: "mine" }),
+      withStagingQuota(runtime.fetch, async (step, finalized) => {
+        if (step !== "begin" || finalized !== 1) return undefined;
+        const teammate = await push(
+          runtime,
+          theirs,
+          runtime.fetch,
+          ["--json", "--force"],
+          "teammate.env",
+        );
+        expect(teammate.stderr).toBe("");
+        return undefined;
+      }),
+    );
+    const diagnostic = JSON.parse(interrupted.stderr);
+    expect(diagnostic).toMatchObject({ code: "stale_head", changedCount: 62 });
+    expect(diagnostic.detail).toContain(
+      "62 of 127 changes are published and saved. Then someone else published",
+    );
+    // The same file again would undo the teammate's change, so it is refused.
+    const conflicting = await push(
+      runtime,
+      dotenv(127, { VAR_0: "mine" }),
+      withStagingQuota(runtime.fetch),
+    );
+    expect(JSON.parse(conflicting.stderr).category).toBe("conflict");
+    const kept = await published(runtime);
+    expect(kept.VAR_0).toBe("theirs");
+    expect(Object.keys(kept)).toHaveLength(63);
+    // With their change in the file, the rest goes out.
+    const finished = await push(
+      runtime,
+      `${dotenv(127, { VAR_0: "theirs" })}TEAM=1\n`,
+      withStagingQuota(runtime.fetch),
+    );
+    expect(finished.stderr).toBe("");
+    const all = await published(runtime);
+    expect(all).toMatchObject({ VAR_0: "theirs", TEAM: "1" });
+    expect(Object.keys(all)).toHaveLength(128);
+  }, 60_000);
 });
 
 describe("publication baseline reconciliation", () => {

@@ -1,21 +1,23 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
-  assertPublicationAccepted,
   type BaselineConflict,
   type BaselineReconciliation,
   type BaselineResolution,
   changedVariableIdsSinceBaseline,
-  createPublicationArtifacts,
   type DecodedVariable,
   decodeSyncVariables,
   PublicationUncertainError,
   PublicationTerminalError,
   PublicationJournalError,
   type PublicationContext,
+  type PublicationVariable,
+  PartialPublicationError,
+  planRevisions,
+  PublicationTooLargeError,
   ProtocolTransportError,
+  publishVariables,
   reconcilePublicationBaseline,
-  reviewPublication,
   type SyncPageWire,
   withResolvedConflicts,
 } from "@dotrelay/client";
@@ -23,7 +25,6 @@ import {
   bytesToUuid,
   generateEncryptionKeyPair,
   parseProtocolObject,
-  sha384,
 } from "@dotrelay/contracts";
 import { listEnvironments, listTeams } from "./admin";
 import type { ParsedArguments } from "./args";
@@ -32,7 +33,7 @@ import {
   writePublicationBaseline,
 } from "./baseline-store";
 import { classifyVariablesInteractively } from "./classify-ui";
-import { reviewFrame, wrapForRail } from "./components";
+import { note, reviewFrame, wrapForRail } from "./components";
 import {
   type ClassifiedDotenvEntry,
   classifyDotenv,
@@ -57,6 +58,7 @@ import {
   createGitTrackingProbe,
   ensureLocalGitExclusion,
 } from "./git-tracking";
+import { defaultNetworkPolicy } from "./network";
 import { createProgress, type Progress } from "./progress";
 import { paint } from "./ui";
 import {
@@ -70,6 +72,7 @@ import {
   type ValueOwnership,
   valueDiffsForPull,
 } from "./value-diff";
+import { cancelKilledUploads, withUploadRecords } from "./upload-record";
 import {
   createDeviceAdmin,
   ask,
@@ -361,7 +364,7 @@ export const variablesFromDotenv = (
 export const toPublicationVariable = (
   variable: DecodedVariable,
   existing: readonly DecodedVariable[],
-): Parameters<typeof createPublicationArtifacts>[0][number] => {
+): PublicationVariable => {
   const prior = existing.find((candidate) => candidate.id === variable.id);
   return {
     ...variable,
@@ -770,6 +773,97 @@ export const publicationFloor = (
   return floor === undefined ? {} : { authoredAtNotBeforeMs: floor };
 };
 
+// A push checks its own size before it uploads, so by then this answer means
+// the person's other uploads fill their room on the server. The CLI can't see
+// whether those are still running or were left behind.
+const STAGING_FULL_DETAIL =
+  "the server has no room for this upload while another push of yours is unfinished. It may be running right now on another device, so wait for it, then run the same command again. If that keeps failing, an interrupted push left its upload behind, and the server removes it within 24 hours.";
+
+// Turns what stopped an upload into a message. When a split push stopped
+// partway, the message says how much is already saved and how to send the
+// rest; the category and code stay those of the failure itself.
+// `splitTotal` is the number of changes in a split push, or 0 for one that
+// fits a Revision.
+const publicationFailure = (error: unknown, splitTotal: number): CliError => {
+  const partial = error instanceof PartialPublicationError ? error : null;
+  const cause = partial ? partial.cause : error;
+  const saved = partial
+    ? `${partial.publishedVariables} of ${partial.totalVariables} changes are published and saved. `
+    : "";
+  const finish = "Run the same command again to publish the rest.";
+  const details = partial ? { changedCount: partial.publishedVariables } : {};
+  if (cause instanceof PublicationUncertainError)
+    return new CliError(
+      "transient",
+      splitTotal > 0
+        ? `${saved || `Not all of the ${splitTotal} changes are published. `}The connection was lost before the server confirmed the ${partial ? "next" : "first"} ones. Run the same command again to check them and publish the rest.`
+        : cause.message,
+      details,
+      "publication_uncertain",
+    );
+  if (cause instanceof CliError)
+    return partial
+      ? new CliError(
+          cause.category,
+          `${saved}Then: ${cause.message} ${finish}`,
+          details,
+          cause.code,
+        )
+      : cause;
+  const problem = cause as { problem?: { code?: string } };
+  const code = problem.problem?.code ?? "service_unavailable";
+  const category = [
+    "stale_head",
+    "stale_epoch",
+    "operation_conflict",
+    "state_conflict",
+    "genesis_exists",
+    "authored_at_out_of_range",
+  ].includes(code)
+    ? "conflict"
+    : [
+          "invalid_crypto_object",
+          "unsupported_media_type",
+          "unsupported_crypto_suite",
+        ].includes(code)
+      ? "crypto"
+      : "transient";
+  if (code === "payload_too_large")
+    return new CliError(
+      category,
+      partial
+        ? `${saved}The rest weren't: ${STAGING_FULL_DETAIL}`
+        : `nothing was published: ${STAGING_FULL_DETAIL}`,
+      details,
+      code,
+    );
+  if (partial)
+    return new CliError(
+      category,
+      `${saved}${
+        code === "stale_head"
+          ? "Then someone else published to the environment, so the rest weren't sent and their changes are untouched. Run the same command again to compare your file with the latest revision and publish the rest."
+          : code === "authored_at_out_of_range"
+            ? `The rest weren't. ${detailForProblem(code)}`
+            : `The rest weren't, because the server ${category === "conflict" ? "refused them" : "couldn't save them"} (${code}). ${finish}`
+      }`,
+      details,
+      code,
+    );
+  return new CliError(
+    category,
+    code === "stale_head"
+      ? "the environment changed on the server after your changes were compared with it. Nothing more was published. Run the command again to compare them with the latest revision."
+      : code === "authored_at_out_of_range"
+        ? detailForProblem(code)
+        : category === "conflict"
+          ? "the server refused the push because it conflicts with the environment's current state. Run the command again."
+          : `the server couldn't save the new revision (${code}). Try again.`,
+    {},
+    code,
+  );
+};
+
 /**
  * Finishes a publication an earlier command left unconfirmed, and says
  * whether there was one. It may land now, on any Environment this Device
@@ -805,6 +899,27 @@ export const settleEarlierPublication = async (
   }
 };
 
+const cancelOwnKilledUploads = async (
+  options: WorkflowOptions,
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+): Promise<void> =>
+  cancelKilledUploads(
+    synced.workflow.transport,
+    options.stateDirectory,
+    synced.workflow.publicationContext.actorDeviceId,
+  );
+
+const plannedRevisionCount = (
+  variables: readonly PublicationDraft[],
+): number => {
+  try {
+    return planRevisions(variables).length;
+  } catch (error) {
+    if (!(error instanceof PublicationTooLargeError)) throw error;
+    throw new CliError("invocation", error.message, {}, "publication_invalid");
+  }
+};
+
 export const publish = async (
   options: WorkflowOptions,
   parsed: ParsedArguments,
@@ -819,6 +934,7 @@ export const publish = async (
 ): Promise<Record<string, unknown>> => {
   const synced = await syncWorkflow(options, parsed, { quiet: true });
   await settleEarlierPublication(synced);
+  await cancelOwnKilledUploads(options, synced);
   let draftVariables: readonly PublicationDraft[];
   if (mutation === "ROLLBACK" && rollback)
     draftVariables = draftForRollback(synced.variables, variables, rollback);
@@ -998,109 +1114,142 @@ export const publish = async (
         );
     }
   }
-  const progress: Progress = createProgress({
-    output: options.terminal?.output ?? process.stderr,
-    live: (options.terminal?.output as { isTTY?: boolean })?.isTTY === true,
-    quiet: options.noInput || parsed.json,
-  });
-  progress.start("Encrypting and signing on this device");
-  let artifacts: Awaited<ReturnType<typeof createPublicationArtifacts>>;
-  try {
-    artifacts = await createPublicationArtifacts(draftVariables, context);
-    assertPublicationAccepted(reviewPublication(artifacts.commandBytes));
-  } catch (error) {
-    progress.fail("Couldn't encrypt the changes");
-    if (error instanceof CliError) throw error;
-    throw new CliError(
-      "invocation",
-      sanitizeCliText(
-        error instanceof Error ? error.message : "couldn't prepare the changes",
-      ).slice(0, 512) || "couldn't prepare the changes",
-      {},
-      "publication_invalid",
-    );
-  }
   const changedCount = draftVariables.filter(
     (variable) => variable.hasDraftChange,
   ).length;
-  progress.done(
-    `Encrypted and signed ${changedCount} ${changedCount === 1 ? "change" : "changes"}`,
-  );
-  const operationId = crypto.randomUUID();
-  progress.start("Uploading");
-  try {
-    await synced.workflow.transport.begin({
-      operationId,
-      deviceId: synced.workflow.deviceId,
-      kind: mutation === "ROLLBACK" ? "ROLLBACK" : "REVISION_PUBLICATION",
-      commandBytes: artifacts.commandBytes,
-      commandDigest: await sha384(artifacts.commandBytes),
+  const revisionCount =
+    mutation === "ROLLBACK" ? 1 : plannedRevisionCount(draftVariables);
+  let split = revisionCount > 1;
+  const progressOutput = options.terminal?.output ?? process.stderr;
+  // A split push can take minutes, so automation hears about it as well.
+  const progressFor = (quiet: boolean): Progress =>
+    createProgress({
+      output: progressOutput,
+      live: (progressOutput as { isTTY?: boolean }).isTTY === true,
+      quiet: parsed.json || quiet,
     });
-    for (const staged of artifacts.stagedObjects)
-      await synced.workflow.transport.stage({
-        operationId,
-        deviceId: synced.workflow.deviceId,
-        objectId: staged.objectId,
-        bytes: staged.bytes,
-      });
-    await synced.workflow.transport.finalize({
-      operationId,
-      deviceId: synced.workflow.deviceId,
-      request: artifacts.request,
+  let progress = progressFor(options.noInput === true && !split);
+  if (split && !parsed.json)
+    progressOutput.write(
+      `${note(
+        `${changedCount} changes don't fit in one revision, so they're published as ${revisionCount}. Until the last one is up, a teammate who pulls gets only some of them.`,
+      )}\n`,
+    );
+  let step = split
+    ? `Publishing revision 1 of ${revisionCount}`
+    : "Encrypting and signing on this device";
+  progress.start(step);
+  // Tells a failure to prepare the changes from a failed upload.
+  let uploading = false;
+  let resized = false;
+  const transport = withUploadRecords(
+    synced.workflow.transport,
+    options.stateDirectory,
+  );
+  let published: Awaited<ReturnType<typeof publishVariables>>;
+  try {
+    let revision = 1;
+    // Set when the server has no room for a Revision that fits on its own;
+    // publishVariables then sends it in smaller ones.
+    let refusedForSize = false;
+    const noticeRefusal = async <T>(request: Promise<T>): Promise<T> => {
+      try {
+        return await request;
+      } catch (error) {
+        refusedForSize ||=
+          error instanceof ProtocolTransportError &&
+          error.problem.code === "payload_too_large";
+        throw error;
+      }
+    };
+    published = await publishVariables({
+      transport: {
+        ...transport,
+        stage: (request) => noticeRefusal(transport.stage(request)),
+        finalize: (request) => noticeRefusal(transport.finalize(request)),
+        begin: (request) => {
+          if (refusedForSize) {
+            refusedForSize = false;
+            resized = true;
+            split = true;
+            if (options.noInput) progress = progressFor(false);
+            progress.done(
+              "The server has little room left for uploads, so the changes are published in smaller revisions",
+            );
+            step = `Publishing revision ${revision}`;
+            progress.start(step);
+          }
+          if (!uploading && !split) {
+            progress.done(
+              `Encrypted and signed ${changedCount} ${changedCount === 1 ? "change" : "changes"}`,
+            );
+            step = "Uploading";
+            progress.start(step);
+          }
+          uploading = true;
+          return noticeRefusal(transport.begin(request));
+        },
+      },
+      variables: draftVariables,
+      context,
+      onPublished: (done, total) => {
+        if (!split) return;
+        progress.done(`Published ${done} of ${total} changes`);
+        if (done === total) return;
+        revision += 1;
+        step = `Publishing revision ${revision}${resized ? "" : ` of ${revisionCount}`}`;
+        progress.start(step);
+      },
+      sleep: async (milliseconds) => {
+        progress.done(
+          `The server is limiting requests. Continuing in ${Math.ceil(milliseconds / 1000)} seconds`,
+        );
+        await (options.networkPolicy ?? defaultNetworkPolicy).sleep(
+          milliseconds,
+        );
+        progress.start(step);
+      },
     });
   } catch (error) {
-    if (error instanceof PublicationUncertainError)
+    if (!uploading) {
+      progress.fail("Couldn't encrypt the changes");
+      if (error instanceof CliError) throw error;
       throw new CliError(
-        "transient",
-        error.message,
+        "invocation",
+        sanitizeCliText(
+          error instanceof Error
+            ? error.message
+            : "couldn't prepare the changes",
+        ).slice(0, 512) || "couldn't prepare the changes",
         {},
-        "publication_uncertain",
+        "publication_invalid",
       );
-    await synced.workflow.transport
-      .cancel({ operationId, deviceId: synced.workflow.deviceId })
-      .catch(() => undefined);
+    }
     progress.fail("Upload stopped");
-    if (error instanceof CliError) throw error;
-    const problem = error as { problem?: { code?: string } };
-    const code = problem.problem?.code ?? "service_unavailable";
-    const category = [
-      "stale_head",
-      "stale_epoch",
-      "operation_conflict",
-      "state_conflict",
-      "genesis_exists",
-      "authored_at_out_of_range",
-    ].includes(code)
-      ? "conflict"
-      : [
-            "invalid_crypto_object",
-            "unsupported_media_type",
-            "unsupported_crypto_suite",
-          ].includes(code)
-        ? "crypto"
-        : "transient";
-    throw new CliError(
-      category,
-      code === "stale_head"
-        ? "the environment changed on the server after your changes were compared with it. Nothing more was published. Run the command again to compare them with the latest revision."
-        : code === "authored_at_out_of_range"
-          ? detailForProblem(code)
-          : category === "conflict"
-            ? "the server refused the push because it conflicts with the environment's current state. Run the command again."
-            : `the server couldn't save the new revision (${code}). Try again.`,
-      {},
-      code,
-    );
+    throw publicationFailure(error, split ? changedCount : 0);
   }
-  progress.done("Uploaded and saved on the server");
+  if (!split) progress.done("Uploaded and saved on the server");
   await settleFallbackBaseline(options, reconciliation);
   return {
-    revision: artifacts.request.revision.id,
-    lanes: artifacts.encryptedLaneCount,
-    tombstones: artifacts.tombstoneLaneCount,
+    revision: published.at(-1)?.request.revision.id ?? null,
+    lanes: published.reduce(
+      (total, artifacts) => total + artifacts.encryptedLaneCount,
+      0,
+    ),
+    tombstones: published.reduce(
+      (total, artifacts) => total + artifacts.tombstoneLaneCount,
+      0,
+    ),
+    ...(split
+      ? {
+          revisions: published.map(
+            (artifacts) => artifacts.request.revision.id,
+          ),
+        }
+      : {}),
     message: mutation === "ROLLBACK" ? "Rollback published" : "Published",
     // What the person sees: how much changed, and where it went.
-    summary: `${mutation === "ROLLBACK" ? "Rolled back" : "Published"} ${changes.length} ${changes.length === 1 ? "change" : "changes"}${environmentLabel ? ` to ${environmentLabel}` : ""}`,
+    summary: `${mutation === "ROLLBACK" ? "Rolled back" : "Published"} ${changes.length} ${changes.length === 1 ? "change" : "changes"}${environmentLabel ? ` to ${environmentLabel}` : ""}${split ? ` in ${published.length} revisions` : ""}`,
     ...pendingActionsField(synced.workflow.pendingActions),
   };
 };
@@ -1113,6 +1262,7 @@ export const isUndisclosedUserDefinedValue = (
   variable.value === null;
 
 export const shareEnvironmentWithPeerDevices = async (
+  options: WorkflowOptions,
   synced: Awaited<ReturnType<typeof syncWorkflow>>,
 ): Promise<void> => {
   // A pull can trigger peer sharing too; settle an older uncertain
@@ -1166,56 +1316,46 @@ export const shareEnvironmentWithPeerDevices = async (
       }),
     );
   if (draft.length === 0) return;
-  const artifacts = await createPublicationArtifacts(draft, context);
-  assertPublicationAccepted(reviewPublication(artifacts.commandBytes));
-  const operationId = crypto.randomUUID();
-  const deviceId = synced.workflow.deviceId;
+  await cancelOwnKilledUploads(options, synced);
   try {
-    await synced.workflow.transport.begin({
-      operationId,
-      deviceId,
-      kind: "REVISION_PUBLICATION",
-      commandBytes: artifacts.commandBytes,
-      commandDigest: await sha384(artifacts.commandBytes),
-    });
-    for (const staged of artifacts.stagedObjects)
-      await synced.workflow.transport.stage({
-        operationId,
-        deviceId,
-        objectId: staged.objectId,
-        bytes: staged.bytes,
-      });
-    await synced.workflow.transport.finalize({
-      operationId,
-      deviceId,
-      request: artifacts.request,
+    await publishVariables({
+      transport: withUploadRecords(
+        synced.workflow.transport,
+        options.stateDirectory,
+      ),
+      variables: draft,
+      context,
     });
   } catch (error) {
-    if (error instanceof PublicationUncertainError)
+    const partial = error instanceof PartialPublicationError ? error : null;
+    const cause = partial ? partial.cause : error;
+    if (cause instanceof PublicationUncertainError)
       throw new CliError(
         "transient",
-        error.message,
+        cause.message,
         {},
         "publication_uncertain",
       );
-    await synced.workflow.transport
-      .cancel({ operationId, deviceId })
-      .catch(() => undefined);
     if (
-      error instanceof ProtocolTransportError &&
-      error.problem.code === "authored_at_out_of_range"
+      cause instanceof ProtocolTransportError &&
+      cause.problem.code === "authored_at_out_of_range"
     )
       throw new CliError(
         "conflict",
-        detailForProblem(error.problem.code),
+        detailForProblem(cause.problem.code),
         {},
-        error.problem.code,
+        cause.problem.code,
       );
-    throw error instanceof CliError
-      ? error
+    throw cause instanceof CliError
+      ? cause
       : new CliError(
           "transient",
-          "couldn't share this environment with your other devices",
+          (cause as { problem?: { code?: string } }).problem?.code ===
+            "payload_too_large"
+            ? `couldn't share this environment with your other devices: ${STAGING_FULL_DETAIL}`
+            : partial
+              ? `shared ${partial.publishedVariables} of this environment's ${partial.totalVariables} variables with your other devices, then stopped. Run the command again to share the rest.`
+              : "couldn't share this environment with your other devices",
           {},
           "peer_share_failed",
         );
