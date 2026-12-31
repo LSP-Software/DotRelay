@@ -6,6 +6,7 @@ import {
 } from "@dotrelay/client";
 import { AccountKeyRequestError } from "./account-keys";
 import {
+  addEncryptionPassword,
   commitPresentedRecoveryCode,
   discardPresentedRecoveryCode,
   type RecoveryCeremonyHolder,
@@ -194,3 +195,68 @@ test("a rotation the server never received leaves the previous code working", as
   expect(confirmed.message).toBe("The previous recovery code still works.");
   expect(afterClosing.code).toBeNull();
 });
+
+test("a password change that can't retire the old password says so", async () => {
+  const pin = {
+    origin: "https://relay.example",
+    serverProfileId: crypto.randomUUID(),
+  };
+  const userId = crypto.randomUUID();
+  const bootstrap = await createDeviceBootstrap({ pin, userId });
+  const storage = createBrowserDeviceStorage(pin);
+  await storage.save(bootstrap.bundle);
+  const initial = e2eWorkspaceBoundary("hosted");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) =>
+    String(url).endsWith("/revoke")
+      ? Response.json({ code: "service_unavailable" }, { status: 503 })
+      : Response.json({ idempotent: false })) as unknown as typeof fetch;
+  let error: string | null = null;
+  try {
+    await new Promise<void>((resolve) =>
+      addEncryptionPassword(
+        {
+          actor: { origin: pin.origin } as never,
+          boundary: {
+            ...initial,
+            profile: { ...initial.profile, ...pin },
+            session: { ...initial.session, userId },
+            device: {
+              ...initial.device,
+              active: true,
+              id: bootstrap.deviceId,
+              signingPublicKey: Buffer.from(
+                bootstrap.ed25519PublicKey,
+              ).toString("hex"),
+            },
+          },
+          wrappers: [{ wrapperId: "01".repeat(16), type: "password" } as never],
+          accountMasterKey: {
+            read: () => new Uint8Array(32).fill(7),
+            write: () => {},
+            clear: () => {},
+          } as never,
+          passkeyAvailable: false,
+        },
+        "correct-horse-battery-9",
+        {
+          setBusy: () => {},
+          setMessage: () => {},
+          setError: (next) => {
+            error = next;
+            if (next !== null) resolve();
+          },
+          setCode: () => {},
+          clearInputs: () => {},
+          setAccountUnlocked: () => {},
+        },
+        resolve,
+        () => {},
+      ),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    await storage.remove({ pin, deviceId: uuidToBytes(bootstrap.deviceId) });
+  }
+  expect(error as string | null).toContain("the old one may still work");
+}, 30_000);

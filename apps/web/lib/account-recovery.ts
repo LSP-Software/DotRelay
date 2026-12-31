@@ -952,6 +952,7 @@ export const addEncryptionPassword = (
     feedback.setBusy(true);
     feedback.setError(null);
     feedback.setMessage(null);
+    let added = false;
     try {
       const profile = boundary.profile;
       const device = boundary.device;
@@ -976,6 +977,7 @@ export const addEncryptionPassword = (
         String(bundle.userIdentityGeneration),
         "add",
       );
+      added = true;
       for (const wrapper of replaced)
         await revokeAccountKeyWrapper(
           actor,
@@ -991,7 +993,12 @@ export const addEncryptionPassword = (
       );
     } catch (error) {
       feedback.setError(
-        recoveryErrorMessage(error, "The password wasn't added. Try again."),
+        added
+          ? "Your new password was added, but the old one may still work. Change the password again to retire it."
+          : recoveryErrorMessage(
+              error,
+              "The password wasn't added. Try again.",
+            ),
       );
     } finally {
       feedback.setBusy(false);
