@@ -129,18 +129,18 @@ const createdEnvironmentByInvocation = new WeakMap<object, string>();
 // their own rosters report them. They only say who sent a key, never that it
 // can be used.
 const unconfirmedSigningKeys = (
-  boundary: Boundary,
+  reported: Boundary,
   users: ReadonlyMap<string, UserAccountTrust>,
 ): Uint8Array[] => {
   const unconfirmed = (userId: string): boolean => {
     const user = users.get(userId);
     return (
-      userId !== boundary.session.userId &&
+      userId !== reported.session.userId &&
       !(user?.status === "verified" && user.confirmed)
     );
   };
   return [
-    ...boundary.signingTrustDevices
+    ...reported.signingTrustDevices
       .filter((device) => unconfirmed(device.userId))
       .flatMap((device) => {
         try {
@@ -357,6 +357,7 @@ export const loadWorkflowSession = async (
   }
   // From here on every key list comes from a verified Account Device roster
   // (ADR 0015): the boundary is narrowed before any key is used.
+  const reportedBoundary = boundary;
   const accountTrust = await establishAccountTrust({
     options,
     boundary,
@@ -602,7 +603,9 @@ export const loadWorkflowSession = async (
       // A new member's first key comes from a teammate they haven't confirmed
       // yet. The key stays unopened, but the commands that show and confirm
       // that teammate's fingerprint must still run. Confirming someone fixes
-      // nothing when the signer is already trusted, or is nobody known.
+      // nothing when the signer is already trusted, or is nobody known. The
+      // narrowed boundary leaves out a teammate whose identity changed, so
+      // the signer is looked up in what the service reported.
       if (
         !(error instanceof ProjectEpochGrantVerificationError) ||
         (await isSignedByTrustedKey(
@@ -611,7 +614,10 @@ export const loadWorkflowSession = async (
         )) ||
         !(await isSignedByTrustedKey(
           parseProtocolObject(grant),
-          unconfirmedSigningKeys(boundary, accountTrust.resolution.users),
+          unconfirmedSigningKeys(
+            reportedBoundary,
+            accountTrust.resolution.users,
+          ),
         ))
       )
         throw error;

@@ -7473,6 +7473,18 @@ describe("pull after Project epoch rotations", () => {
         revisions: project.revisions,
       });
       let accountRosters: Record<string, string> = {};
+      // The teammate now has another account key; the Device stays the same.
+      const changeAuthorIdentity = async () => {
+        accountRosters = {
+          ...accountRosters,
+          [project.authorUserId]: await signedRoster(
+            generateAccountMasterKey(),
+            project.authorUserId,
+            2,
+            [authorDevice(project)],
+          ),
+        };
+      };
       const as = async (...args: string[]) => {
         const { result, postedRosters } = await pullWith(project, {
           links: project.links,
@@ -7484,7 +7496,10 @@ describe("pull after Project epoch rotations", () => {
             : {}),
         });
         for (const roster of postedRosters)
-          accountRosters = { [ids.user]: String(roster.object) };
+          accountRosters = {
+            ...accountRosters,
+            [ids.user]: String(roster.object),
+          };
         return result;
       };
       const trust = (...flags: string[]) =>
@@ -7502,7 +7517,7 @@ describe("pull after Project epoch rotations", () => {
           }
         ).members.find((member) => member.userId === project.authorUserId);
       };
-      return { as, trust, author };
+      return { as, trust, author, changeAuthorIdentity };
     };
 
     test("a new Member can confirm the teammate whose Project key they were sent", async () => {
@@ -7529,6 +7544,28 @@ describe("pull after Project epoch rotations", () => {
       const pulled = await as();
       expect(pulled.exitCode).toBe(0);
       expect(pulled.stdout).toContain("LOG_LEVEL='epoch-three'");
+    });
+
+    test("a teammate whose identity changed can be confirmed again", async () => {
+      const { as, trust, author, changeAuthorIdentity } =
+        await invitedMember(3);
+      const before = (await author())?.fingerprint ?? "";
+      expect((await trust("--fingerprint", before)).exitCode).toBe(0);
+      expect((await as()).exitCode).toBe(0);
+      await changeAuthorIdentity();
+
+      const refused = await as();
+      expect(refused.exitCode).toBe(5);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("dotrelay team trust <user-id>");
+      const after = (await author())?.fingerprint ?? "";
+      expect(after).not.toBe(before);
+      // The fingerprint compared earlier doesn't confirm the new identity.
+      expect((await trust("--fingerprint", before)).exitCode).not.toBe(0);
+      expect((await as()).exitCode).toBe(5);
+
+      expect((await trust("--fingerprint", after)).exitCode).toBe(0);
+      expect((await as()).exitCode).toBe(0);
     });
 
     test("a confirmed teammate's grant for the wrong epoch isn't blamed on someone unconfirmed", async () => {
