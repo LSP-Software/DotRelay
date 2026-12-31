@@ -126,6 +126,8 @@ const softDeleteTeam = async (
  * Projects. Operations and Audit Facts stay; they hold only opaque ids.
  */
 const purgeTeam = async (transaction: PersistenceClient, teamId: string) => {
+  // Lock the Team before its invitations, as accepting and revoking one do.
+  await transaction.$executeRaw`SELECT "id" FROM "teams" WHERE "id" = ${teamId}::uuid FOR UPDATE`;
   await allowPurge(transaction);
   await transaction.$executeRaw`
     CREATE TEMP TABLE IF NOT EXISTS "purge_protocol_objects" ("id" UUID PRIMARY KEY)

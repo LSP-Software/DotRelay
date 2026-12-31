@@ -3454,6 +3454,61 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     }
   });
 
+  test("purging a Team cannot deadlock with work on its invitations", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { device, teamId, user } = await createProjectFixture("purge-race");
+    const invitation = await new MembershipAdministrationRepository().invite(
+      database,
+      {
+        teamId,
+        providerSubject: "purge-race-invitee",
+        operation: {
+          ...(await createOperationInput(user.id, "purge-race-invite")),
+          actorDeviceId: device.id,
+        },
+      },
+    );
+    if (!("invitation" in invitation)) throw new Error("invitation missing");
+    const teams = new TeamLifecycleRepository();
+    const deletedAt = new Date();
+    await teams.deleteTeam(database, {
+      teamId,
+      confirmName: "purge-race",
+      operation: {
+        ...(await createOperationInput(user.id, "purge-race-delete")),
+        actorDeviceId: device.id,
+      },
+      now: deletedAt,
+    });
+    // Accepting or revoking an invitation locks the Team first and the
+    // invitation second. Hold the Team while the purge queues.
+    const accepting = new Client({ connectionString: testDatabaseUrl.href });
+    await accepting.connect();
+    try {
+      await accepting.query("BEGIN");
+      await accepting.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const purging = teams.purgeDeletedTeams(
+        database,
+        new Date(deletedAt.getTime() + TEAM_PURGE_AFTER_MS + 1),
+      );
+      purging.catch(() => undefined);
+      await waitUntilBlocking(accepting);
+      await accepting.query(
+        "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
+        [invitation.invitation.id],
+      );
+      await accepting.query("COMMIT");
+      await purging;
+    } finally {
+      await accepting.end();
+    }
+    expect(
+      await database.team.findUnique({ where: { id: teamId } }),
+    ).toBeNull();
+  });
+
   test("lets a Member leave like a removal and keeps the last owner", async () => {
     const { device, projectId, teamId, user } =
       await createProjectFixture("leave-team");
