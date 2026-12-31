@@ -86,15 +86,13 @@ describe("protocol API contracts", () => {
       ],
       nextCursor: null,
     });
-    const largest = decodeSyncPage(
-      encodeSyncPage(pageWith(CBOR_LIMITS.maxStagingObjects)),
-    );
-    expect(largest.revisions[0]?.objects).toHaveLength(
-      CBOR_LIMITS.maxStagingObjects,
-    );
-    expect(() =>
-      encodeSyncPage(pageWith(CBOR_LIMITS.maxSyncObjects + 1)),
-    ).toThrow(ContractError);
+    // The operation's command takes one staging place, and a page counts the
+    // Revision itself as one more object.
+    const largest = CBOR_LIMITS.maxStagingObjects - 1;
+    expect(
+      decodeSyncPage(encodeSyncPage(pageWith(largest))).revisions[0]?.objects,
+    ).toHaveLength(largest);
+    expect(() => encodeSyncPage(pageWith(largest + 1))).toThrow(ContractError);
   });
 
   test("parses finalize publication requests with strict JSON", () => {

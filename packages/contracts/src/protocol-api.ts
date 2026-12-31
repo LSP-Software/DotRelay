@@ -599,31 +599,20 @@ const encodeRevision = (revision: SyncRevisionWire): CborValue => {
   return fields;
 };
 
-// One operation may stage maxStagingObjects, so a page must be able to carry
-// a Revision of that many objects.
-const requireSyncPageSize = (
-  revisionCount: number,
-  objectCount: number,
-  byteCount: number,
-): void => {
-  if (
-    revisionCount > CBOR_LIMITS.maxSyncObjects ||
-    objectCount > CBOR_LIMITS.maxSyncObjects ||
-    byteCount > CBOR_LIMITS.maxSyncBytes
-  )
-    contractError("payload_too_large");
-};
-
 export const encodeSyncPage = (page: SyncPageWire): Uint8Array => {
   let objectCount = 0;
   let byteCount = 0;
   for (const revision of page.revisions) {
-    objectCount += revision.objects.length;
+    objectCount += revision.objects.length + 1;
     for (const object of revision.objects) {
       byteCount += object.canonicalBytes.length;
     }
   }
-  requireSyncPageSize(page.revisions.length, objectCount, byteCount);
+  if (
+    objectCount > CBOR_LIMITS.maxSyncObjects ||
+    byteCount > CBOR_LIMITS.maxSyncBytes
+  )
+    contractError("payload_too_large");
   const envelope = new Map<number, CborValue>([
     [SYNC_FIELD.environmentId, uuidToBytes(page.environmentId)],
     [SYNC_FIELD.trustedRevisionId, uuidToBytes(page.trustedRevisionId)],
@@ -680,7 +669,7 @@ export const decodeSyncPage = (encoded: Uint8Array): SyncPageWire => {
     if (!(revisionValue instanceof Map)) contractError("invalid_request");
     const objectsValue = revisionValue.get(SYNC_FIELD.objects);
     if (!Array.isArray(objectsValue)) contractError("invalid_request");
-    objectCount += objectsValue.length;
+    objectCount += objectsValue.length + 1;
     for (const objectValue of objectsValue) {
       const bytes =
         objectValue instanceof Map
@@ -689,7 +678,11 @@ export const decodeSyncPage = (encoded: Uint8Array): SyncPageWire => {
       if (bytes instanceof Uint8Array) byteCount += bytes.length;
     }
   }
-  requireSyncPageSize(revisionsValue.length, objectCount, byteCount);
+  if (
+    objectCount > CBOR_LIMITS.maxSyncObjects ||
+    byteCount > CBOR_LIMITS.maxSyncBytes
+  )
+    contractError("payload_too_large");
   const revisions = revisionsValue.map((revisionValue) => {
     if (!(revisionValue instanceof Map)) contractError("invalid_request");
     const objectsValue = revisionValue.get(SYNC_FIELD.objects);

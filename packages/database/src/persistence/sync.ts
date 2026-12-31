@@ -113,9 +113,10 @@ const measureRevisions = (
     GROUP BY member."revisionId"
   `;
 
-// The longest run of Revisions one page may carry. The first always fits:
-// staging bounds a Revision by the same limits. Installed clients count the
-// Revision itself as one more object, so pages of several leave room for it.
+// The longest run of Revisions one page may carry. A page counts a Revision
+// itself as one more object. The first always fits: staging bounds an
+// operation by the same limits and counts its command too, so a Revision has
+// at most one object fewer than a page allows.
 const fitPage = (
   revisionIds: readonly string[],
   sizes: readonly RevisionSize[],
