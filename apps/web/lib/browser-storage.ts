@@ -1,9 +1,16 @@
 const STORAGE_PROBE_KEY = "dotrelay.browser-storage-probe";
 
+/**
+ * Where this browser keeps its Device id. With `userId` it is the entry of
+ * one account, a comma-separated list with the newest id first, for a browser
+ * whose own entry is already taken.
+ */
 export const browserDeviceIdKey = (
   origin: string,
   serverProfileId: string,
-): string => `dotrelay.browser-device:${origin}:${serverProfileId}`;
+  userId?: string,
+): string =>
+  `dotrelay.browser-device:${origin}:${serverProfileId}${userId ? `:${userId}` : ""}`;
 
 export const readStoredBrowserDeviceId = (
   origin: string,
@@ -19,38 +26,108 @@ export const readStoredBrowserDeviceId = (
   }
 };
 
+const accountDeviceIds = (
+  origin: string,
+  serverProfileId: string,
+  userId: string,
+): readonly string[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const entry = window.localStorage.getItem(
+      browserDeviceIdKey(origin, serverProfileId, userId),
+    );
+    return entry?.split(",").filter((id) => id !== "") ?? [];
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * The Devices this browser remembers that may be the signed-in account's, in
+ * the order to try them: the account's own first, because the browser's entry
+ * may be another account's.
+ */
+export const storedBrowserDeviceIds = (
+  origin: string,
+  serverProfileId: string,
+  userId: string | undefined,
+): readonly string[] => {
+  const shared = readStoredBrowserDeviceId(origin, serverProfileId);
+  return [
+    ...new Set([
+      ...(userId ? accountDeviceIds(origin, serverProfileId, userId) : []),
+      ...(shared === null ? [] : [shared]),
+    ]),
+  ];
+};
+
+const writeEntry = (key: string, value: string): void => {
+  if (typeof window === "undefined")
+    throw new Error("browser local storage is unavailable");
+  window.localStorage.setItem(key, value);
+  if (window.localStorage.getItem(key) !== value)
+    throw new Error("browser local storage could not keep the Device id");
+};
+
 /**
  * Persists the Device id that lets a fresh page load find this browser's
  * Device. Throws when local storage is denied, exhausted, or otherwise unable
- * to keep the value, so callers can preflight and verify durable storage
- * instead of silently losing the id.
+ * to hold the id, so callers never report a durable enrollment that a reload
+ * would forget.
  */
 export const writeStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
   deviceId: string,
+): void => writeEntry(browserDeviceIdKey(origin, serverProfileId), deviceId);
+
+/**
+ * Remembers a Device of `userId` without dropping any id already stored: each
+ * may be the only way back to a working Device, of this account or another.
+ * Throws like writeStoredBrowserDeviceId. It must stay synchronous: two tabs
+ * could otherwise both find the browser unused and replace each other's id.
+ */
+export const rememberBrowserDevice = (
+  origin: string,
+  serverProfileId: string,
+  userId: string,
+  deviceId: string,
 ): void => {
-  if (typeof window === "undefined")
-    throw new Error("browser local storage is unavailable");
-  const key = browserDeviceIdKey(origin, serverProfileId);
-  window.localStorage.setItem(key, deviceId);
-  if (window.localStorage.getItem(key) !== deviceId)
-    throw new Error("browser local storage could not keep the Device id");
+  const shared = readStoredBrowserDeviceId(origin, serverProfileId);
+  if (shared === deviceId) return;
+  const own = accountDeviceIds(origin, serverProfileId, userId);
+  if (shared === null && own.length === 0)
+    writeStoredBrowserDeviceId(origin, serverProfileId, deviceId);
+  else
+    writeEntry(
+      browserDeviceIdKey(origin, serverProfileId, userId),
+      [deviceId, ...own.filter((id) => id !== deviceId)].join(","),
+    );
 };
 
 /**
- * Forgets `deviceId`, unless another tab has stored a different one since.
+ * Forgets one Device of `userId`, and no other, when the server refused to
+ * create it or no longer accepts it.
  */
 export const removeStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
+  userId: string,
   deviceId: string,
 ): void => {
-  if (readStoredBrowserDeviceId(origin, serverProfileId) !== deviceId) return;
   try {
-    window.localStorage.removeItem(browserDeviceIdKey(origin, serverProfileId));
+    if (readStoredBrowserDeviceId(origin, serverProfileId) === deviceId)
+      window.localStorage.removeItem(
+        browserDeviceIdKey(origin, serverProfileId),
+      );
+    const own = accountDeviceIds(origin, serverProfileId, userId);
+    if (!own.includes(deviceId)) return;
+    const key = browserDeviceIdKey(origin, serverProfileId, userId);
+    const rest = own.filter((id) => id !== deviceId);
+    if (rest.length === 0) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, rest.join(","));
   } catch {
-    // The id of a Device that was never created is as good as none.
+    // An id the server doesn't accept is only tried again.
   }
 };
 

@@ -307,6 +307,21 @@ const hasUsableLocalDevice = (
     throw error;
   });
 
+const holdsAccountKey = async (
+  options: WorkflowOptions,
+  deviceId: string,
+): Promise<boolean> => {
+  try {
+    const key = await resolveDeviceStorage(options).loadAccountKey({
+      pin: options.profile.pin,
+      deviceId: uuidToBytes(deviceId),
+    });
+    return key !== null;
+  } catch {
+    return false;
+  }
+};
+
 export const enrollFirstDevice = async (
   options: WorkflowOptions,
 ): Promise<
@@ -348,13 +363,23 @@ export const enrollFirstDevice = async (
   if (localDeviceId && (await isUsableLocalDevice(options, localDeviceId)))
     return existingDevice(localDeviceId);
   // Signing in to another account replaced the recorded Device, but this
-  // account's Device and its Account Master Key are still here.
-  if (!options.deviceId)
-    for (const candidate of await otherLocalDeviceIds(options, localDeviceId))
+  // account's Device and its Account Master Key are still here. A Device
+  // approved from an old request may be here too without that key, so the
+  // Devices that hold one are tried first.
+  if (!options.deviceId) {
+    const candidates = await otherLocalDeviceIds(options, localDeviceId);
+    const holdsKey = await Promise.all(
+      candidates.map((candidate) => holdsAccountKey(options, candidate)),
+    );
+    for (const candidate of [
+      ...candidates.filter((_, index) => holdsKey[index]),
+      ...candidates.filter((_, index) => !holdsKey[index]),
+    ])
       if (await hasUsableLocalDevice(options, candidate)) {
         await writeDeviceId(metadataPath, options.profile.pin, candidate);
         return existingDevice(candidate);
       }
+  }
   const admin =
     options.admin ??
     createStrictJsonClient(options.profile.pin, options.credentials, {

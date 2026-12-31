@@ -7433,14 +7433,19 @@ describe("pull after Project epoch rotations", () => {
       });
     });
 
-    test("a new Member can confirm the teammate whose Project key they were sent", async () => {
+    // A Member whose Device was sent a Project key by a teammate they haven't
+    // confirmed.
+    const invitedMember = async (
+      grantEpoch: number,
+      others: readonly Record<string, unknown>[] = [],
+    ) => {
       const project = await rotatedProject();
       // Shared by the teammate for this Device; no envelope of their own yet.
       const grant = await createProjectEpochGrantBootstrap({
         serverProfileId: profile.pin.serverProfileId,
         teamId: ids.team,
         projectId: ids.project,
-        projectEpoch: 3,
+        projectEpoch: grantEpoch,
         senderDeviceId: project.authorDeviceId,
         recipientDeviceId: ids.device,
         recipientX25519PublicKey: project.bootstrap.x25519PublicKey,
@@ -7463,10 +7468,23 @@ describe("pull after Project epoch rotations", () => {
             memberSinceMs: 0,
             memberUntilMs: null,
           },
-        ],
+          ...others,
+        ] as never,
         revisions: project.revisions,
       });
       let accountRosters: Record<string, string> = {};
+      // The teammate now has another account key; the Device stays the same.
+      const changeAuthorIdentity = async () => {
+        accountRosters = {
+          ...accountRosters,
+          [project.authorUserId]: await signedRoster(
+            generateAccountMasterKey(),
+            project.authorUserId,
+            2,
+            [authorDevice(project)],
+          ),
+        };
+      };
       const as = async (...args: string[]) => {
         const { result, postedRosters } = await pullWith(project, {
           links: project.links,
@@ -7478,28 +7496,38 @@ describe("pull after Project epoch rotations", () => {
             : {}),
         });
         for (const roster of postedRosters)
-          accountRosters = { [ids.user]: String(roster.object) };
+          accountRosters = {
+            ...accountRosters,
+            [ids.user]: String(roster.object),
+          };
         return result;
       };
       const trust = (...flags: string[]) =>
         as("team", "trust", project.authorUserId, ...flags);
+      const author = async () => {
+        const members = await as("team", "members", "--fingerprints");
+        expect(members.exitCode).toBe(0);
+        return (
+          JSON.parse(members.stdout) as {
+            members: {
+              userId: string;
+              confirmed: boolean;
+              fingerprint: string;
+            }[];
+          }
+        ).members.find((member) => member.userId === project.authorUserId);
+      };
+      return { as, trust, author, changeAuthorIdentity };
+    };
 
+    test("a new Member can confirm the teammate whose Project key they were sent", async () => {
+      const { as, trust, author: readAuthor } = await invitedMember(3);
       const refused = await as();
       expect(refused.exitCode).toBe(5);
       expect(refused.stdout).toBe("");
       expect(refused.stderr).toContain("dotrelay team trust <user-id>");
 
-      const members = await as("team", "members", "--fingerprints");
-      expect(members.exitCode).toBe(0);
-      const author = (
-        JSON.parse(members.stdout) as {
-          members: {
-            userId: string;
-            confirmed: boolean;
-            fingerprint: string;
-          }[];
-        }
-      ).members.find((member) => member.userId === project.authorUserId);
+      const author = await readAuthor();
       expect(author?.confirmed).toBe(false);
 
       // Nothing but a compared fingerprint confirms them.
@@ -7516,6 +7544,50 @@ describe("pull after Project epoch rotations", () => {
       const pulled = await as();
       expect(pulled.exitCode).toBe(0);
       expect(pulled.stdout).toContain("LOG_LEVEL='epoch-three'");
+    });
+
+    test("a teammate whose identity changed can be confirmed again", async () => {
+      const { as, trust, author, changeAuthorIdentity } =
+        await invitedMember(3);
+      const before = (await author())?.fingerprint ?? "";
+      expect((await trust("--fingerprint", before)).exitCode).toBe(0);
+      expect((await as()).exitCode).toBe(0);
+      await changeAuthorIdentity();
+
+      const refused = await as();
+      expect(refused.exitCode).toBe(5);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("dotrelay team trust <user-id>");
+      const after = (await author())?.fingerprint ?? "";
+      expect(after).not.toBe(before);
+      // The fingerprint compared earlier doesn't confirm the new identity.
+      expect((await trust("--fingerprint", before)).exitCode).not.toBe(0);
+      expect((await as()).exitCode).toBe(5);
+
+      expect((await trust("--fingerprint", after)).exitCode).toBe(0);
+      expect((await as()).exitCode).toBe(0);
+    });
+
+    test("a confirmed teammate's grant for the wrong epoch isn't blamed on someone unconfirmed", async () => {
+      const { as, trust, author } = await invitedMember(2, [
+        {
+          deviceId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+          userId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdce",
+          signingPublicKey: "ab".repeat(32),
+          deviceActiveFromMs: 0,
+          deviceActiveUntilMs: null,
+          memberSinceMs: 0,
+          memberUntilMs: null,
+        },
+      ]);
+      const fingerprint = (await author())?.fingerprint ?? "";
+      expect((await trust("--fingerprint", fingerprint)).exitCode).toBe(0);
+
+      const pulled = await as();
+      expect(pulled.exitCode).not.toBe(0);
+      expect(pulled.stderr).not.toContain("haven't confirmed");
+      const members = await as("team", "members");
+      expect(members.exitCode).not.toBe(0);
     });
 
     test("a teammate's injected Device cannot sign Revisions the client accepts", async () => {

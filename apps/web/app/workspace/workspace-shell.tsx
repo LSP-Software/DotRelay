@@ -114,7 +114,7 @@ import {
 } from "@/lib/browser-account-key";
 import {
   forgetThisBrowser,
-  readStoredBrowserDeviceId,
+  storedBrowserDeviceIds,
 } from "@/lib/browser-storage";
 import {
   type PendingEnrollment,
@@ -2806,10 +2806,11 @@ export const WorkspaceShell = ({
     browserCrypto &&
     boundary.crypto.available &&
     Boolean(boundary.profile.serverProfileId) &&
-    !readStoredBrowserDeviceId(
+    storedBrowserDeviceIds(
       boundary.profile.origin,
       boundary.profile.serverProfileId ?? "",
-    );
+      boundary.session.userId,
+    ).length === 0;
   // A new browser needs no input to create its device keys. Never silently
   // re-enroll a browser that remembers a stale or revoked Device; its manual
   // recovery path stays available. The ref also guards StrictMode effects.

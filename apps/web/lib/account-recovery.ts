@@ -60,8 +60,10 @@ import {
 } from "./account-trust";
 import {
   probeBrowserLocalStorage,
-  writeStoredBrowserDeviceId,
+  rememberBrowserDevice,
+  removeStoredBrowserDeviceId,
 } from "./browser-storage";
+import { forgetReplacedDevices } from "./device-proof";
 import type { WorkspaceBoundary } from "@/lib/workspace-boundary";
 
 // In-browser Account Key recovery: the orchestration behind unlocking the
@@ -292,21 +294,35 @@ export const unlockAccount = async (
       });
       code.fill(0);
       await createBrowserDeviceStorage(pin).save(prepared.bootstrap.bundle);
-      writeStoredBrowserDeviceId(
-        pin.origin,
-        pin.serverProfileId,
-        prepared.bootstrap.deviceId,
-      );
+      const userId = boundary.session.userId;
+      const deviceId = prepared.bootstrap.deviceId;
+      // The ids already stored stay: the server may be unreachable, and one
+      // of them may still be a working Device.
+      rememberBrowserDevice(pin.origin, pin.serverProfileId, userId, deviceId);
       const response = await fetch(`${pin.origin}/api/v1/devices/bootstrap`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(prepared.request),
       });
-      if (!response.ok) throw new Error("Recovery authorization rejected");
-      await inputs.onRecoveredDevice(
-        prepared.bootstrap.deviceId,
-        prepared.accountMasterKey,
+      if (!response.ok) {
+        // A refusal created nothing; after a server error the Device may
+        // exist.
+        if (response.status < 500)
+          removeStoredBrowserDeviceId(
+            pin.origin,
+            pin.serverProfileId,
+            userId,
+            deviceId,
+          );
+        throw new Error("Recovery authorization rejected");
+      }
+      await inputs.onRecoveredDevice(deviceId, prepared.accountMasterKey);
+      await forgetReplacedDevices(
+        boundary.profile.id,
+        { apiOrigin: pin.origin, pin },
+        userId,
+        deviceId,
       );
       feedback.clearInputs();
       feedback.setAccountUnlocked(true);

@@ -10,16 +10,18 @@ import type { Dispatch, SetStateAction } from "react";
 import { bytesToHex } from "@/lib/account-keys";
 import {
   probeBrowserLocalStorage,
-  readStoredBrowserDeviceId,
+  rememberBrowserDevice,
   removeStoredBrowserDeviceId,
-  writeStoredBrowserDeviceId,
+  storedBrowserDeviceIds,
 } from "@/lib/browser-storage";
 import { describeThisBrowser } from "@/lib/device-describe";
 import { retryAfterSecondsFrom } from "@/lib/rate-limit";
 import {
   browserDeviceProof,
+  fetchBrowserBoundary,
   fetchDeviceBoundary,
   fetchWithDeviceProof,
+  forgetReplacedDevices,
 } from "@/lib/device-proof";
 import {
   fetchWorkspaceBoundary,
@@ -172,27 +174,33 @@ export const provisionBrowserDevice = async (
         userId: boundary.session.userId,
       }));
     const operationId = pending?.operationId ?? globalThis.crypto.randomUUID();
+    // Save the keys before the server creates the Device. If the reply is
+    // lost and the tab closes, the account would otherwise keep a Device
+    // whose keys nobody has, and ask for a recovery code that was never
+    // made. A failed save is reported after the request, as before.
+    const keysSaved = await createBrowserDeviceStorage(pin)
+      .save(bootstrap.bundle)
+      .then(
+        () => true,
+        () => false,
+      );
+    const userId = boundary.session.userId;
     if (!pending)
       ctx.pendingEnrollment.set(
         pinKey,
         Object.freeze({ bootstrap, operationId }),
       );
-    // Save the keys before the server creates the Device. If the reply is
-    // lost and the tab closes, the account would otherwise keep a Device
-    // whose keys nobody has, and ask for a recovery code that was never
-    // made. A failed save is reported after the request, as before. A Device
-    // id that is already stored may belong to another account that uses this
-    // browser, so it is replaced only once the server has answered.
-    let savedEarly = false;
-    if (readStoredBrowserDeviceId(pin.origin, pin.serverProfileId) === null)
+    // The ids already stored stay until the server has confirmed this Device:
+    // one may be another account's, another tab's, or this account's own
+    // working Device when the server only failed to report it.
+    if (keysSaved)
       try {
-        await createBrowserDeviceStorage(pin).save(bootstrap.bundle);
-        writeStoredBrowserDeviceId(
+        rememberBrowserDevice(
           pin.origin,
           pin.serverProfileId,
+          userId,
           bootstrap.deviceId,
         );
-        savedEarly = true;
       } catch {
         // persistDeviceLocally tries again and tells the person.
       }
@@ -230,18 +238,20 @@ export const provisionBrowserDevice = async (
       );
     }
     if (!response.ok) {
-      // A refusal created nothing. After a server error, or an earlier
-      // attempt whose reply was lost, the Device may exist, so its id stays.
-      if (savedEarly && response.status < 500)
-        removeStoredBrowserDeviceId(
-          pin.origin,
-          pin.serverProfileId,
-          bootstrap.deviceId,
-        );
       const body = (await response.json().catch(() => null)) as {
         readonly code?: unknown;
       } | null;
       const code = typeof body?.code === "string" ? body.code : null;
+      // A refused first attempt created nothing. After an attempt whose reply
+      // was lost the Device may exist: only a conflict rules that out, because
+      // the server answers a repeated request before it looks for one.
+      if (response.status < 500 && (!pending || code === "state_conflict"))
+        removeStoredBrowserDeviceId(
+          pin.origin,
+          pin.serverProfileId,
+          userId,
+          bootstrap.deviceId,
+        );
       if (code !== "state_conflict")
         throw new ProvisioningMessage(
           bootstrapFailureMessage(
@@ -266,9 +276,10 @@ export const provisionBrowserDevice = async (
         return "records";
       }
       try {
-        writeStoredBrowserDeviceId(
+        rememberBrowserDevice(
           pin.origin,
           pin.serverProfileId,
+          userId,
           bootstrap.deviceId,
         );
       } catch {
@@ -285,8 +296,11 @@ export const provisionBrowserDevice = async (
       } catch {
         return "records";
       }
-      return readStoredBrowserDeviceId(pin.origin, pin.serverProfileId) ===
-        bootstrap.deviceId
+      return storedBrowserDeviceIds(
+        pin.origin,
+        pin.serverProfileId,
+        userId,
+      ).includes(bootstrap.deviceId)
         ? "complete"
         : "device-id";
     };
@@ -385,6 +399,12 @@ export const provisionBrowserDevice = async (
       onOffline();
     }
     if (persistence === "complete") {
+      await forgetReplacedDevices(
+        profileId,
+        { apiOrigin, pin },
+        userId,
+        bootstrap.deviceId,
+      );
       onMessage((current) =>
         current?.includes("pending")
           ? current
@@ -449,18 +469,17 @@ export const repairStaleEpoch = async (
   onInProgress(true);
   onMessage(null);
   try {
-    const storedId = readStoredBrowserDeviceId(pin.origin, pin.serverProfileId);
     const environmentScope = ctx.selectedEnvironmentId ?? ctx.environmentId;
-    const nextBoundary = storedId
-      ? await fetchDeviceBoundary(
-          profileId,
-          { apiOrigin: ctx.apiOrigin, pin, deviceId: storedId },
-          environmentScope,
-        )
-      : await fetchWorkspaceBoundary(
-          profileId,
-          environmentScope ? { environmentId: environmentScope } : {},
-        );
+    const nextBoundary = await fetchBrowserBoundary(
+      profileId,
+      { apiOrigin: ctx.apiOrigin, pin },
+      storedBrowserDeviceIds(
+        pin.origin,
+        pin.serverProfileId,
+        boundary.session.userId,
+      ),
+      environmentScope,
+    );
     if (nextBoundary.connection !== "online") {
       onOffline();
       onMessage(

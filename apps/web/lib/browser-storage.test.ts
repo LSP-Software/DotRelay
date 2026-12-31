@@ -3,6 +3,9 @@ import {
   browserDeviceIdKey,
   probeBrowserLocalStorage,
   readStoredBrowserDeviceId,
+  rememberBrowserDevice,
+  removeStoredBrowserDeviceId,
+  storedBrowserDeviceIds,
   writeStoredBrowserDeviceId,
 } from "./browser-storage";
 
@@ -125,4 +128,22 @@ test("a write that does not survive a read back is reported", () => {
   expect(() =>
     writeStoredBrowserDeviceId("origin", "profile", "device"),
   ).toThrow("could not keep the Device id");
+});
+
+test("an account's entry with a single id still works and grows into a list", () => {
+  const storage = healthyStorage();
+  setWindow(storage);
+  const key = browserDeviceIdKey("origin", "profile", "user");
+  storage.setItem(browserDeviceIdKey("origin", "profile"), "other");
+  storage.setItem(key, "old");
+  const ids = () => storedBrowserDeviceIds("origin", "profile", "user");
+  expect(ids()).toEqual(["old", "other"]);
+  rememberBrowserDevice("origin", "profile", "user", "new");
+  rememberBrowserDevice("origin", "profile", "user", "new");
+  expect(ids()).toEqual(["new", "old", "other"]);
+  removeStoredBrowserDeviceId("origin", "profile", "user", "new");
+  expect(storage.getItem(key)).toBe("old");
+  removeStoredBrowserDeviceId("origin", "profile", "user", "old");
+  expect(storage.getItem(key)).toBeNull();
+  expect(ids()).toEqual(["other"]);
 });

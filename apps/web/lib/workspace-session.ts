@@ -24,7 +24,7 @@ import {
   accountKeyVerification,
   loadDeviceSigningKey,
 } from "@/lib/account-recovery";
-import { readStoredBrowserDeviceId } from "@/lib/browser-storage";
+import { storedBrowserDeviceIds } from "@/lib/browser-storage";
 import {
   AccountRosterUntrustedError,
   establishBrowserAccountTrust,
@@ -50,7 +50,7 @@ import {
 import { resolveUserValueKey } from "@/lib/user-value-key";
 import {
   browserDeviceProof,
-  fetchDeviceBoundary,
+  fetchBrowserBoundary,
   fetchWithDeviceProof,
   knownDeviceProof,
 } from "@/lib/device-proof";
@@ -330,21 +330,25 @@ export const createWorkspaceRefreshLoop = (
         return false;
       }
       const serverProfileId = fetched.profile.serverProfileId;
-      const storedId = serverProfileId
-        ? readStoredBrowserDeviceId(fetched.profile.origin, serverProfileId)
-        : null;
+      const storedIds = serverProfileId
+        ? storedBrowserDeviceIds(
+            fetched.profile.origin,
+            serverProfileId,
+            fetched.session.userId,
+          )
+        : [];
       // The Device's view needs a proof that this browser holds the stored
       // Device's key (ADR 0020). A Device the service refuses, or whose key
       // this browser lost, leaves the session view, which reports no Device.
       const resolved =
-        storedId && serverProfileId && apiOrigin
-          ? await fetchDeviceBoundary(
+        storedIds.length > 0 && serverProfileId && apiOrigin
+          ? await fetchBrowserBoundary(
               profileId,
               {
                 apiOrigin,
                 pin: { origin: fetched.profile.origin, serverProfileId },
-                deviceId: storedId,
               },
+              storedIds,
               environmentId,
             )
           : fetched;
@@ -373,7 +377,7 @@ export const createWorkspaceRefreshLoop = (
       try {
         const masterKey = accountMasterKey.get();
         if (
-          storedId === null &&
+          storedIds.length === 0 &&
           masterKey &&
           resolved.connection === "online" &&
           !resolved.grantsReady &&
@@ -447,7 +451,7 @@ export const createWorkspaceRefreshLoop = (
         // can't be repaired from a refresh; the actor-bound paths
         // surface those to the user instead.
       }
-      if (!storedId) {
+      if (storedIds.length === 0) {
         removeSessionByKey(
           environmentContextKey(
             environmentContextIdentity({

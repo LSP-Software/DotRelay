@@ -268,6 +268,52 @@ describe.concurrent("enrolling this machine", () => {
     expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
   });
 
+  test("signing back in prefers the Device that holds the account key", async () => {
+    const server = createServer();
+    await using first = await createMachine(server);
+    const login = await first.run("login");
+    await using machine = await createMachine(server);
+    await machine.run("login");
+    // Approved requests leave Devices without the account key here. Files are
+    // listed in no fixed order, so some are made before the Device that gets
+    // the key and some after it.
+    const requests: string[] = [];
+    const request = async () => {
+      const name = `request-${requests.length}.json`;
+      const begun = await machine.run(
+        "device",
+        "begin",
+        "--output",
+        machine.path(name),
+      );
+      expect(begun.exitCode).toBe(0);
+      requests.push(String(begun.value.deviceId));
+    };
+    await request();
+    await request();
+    const code = machine.path("code.txt");
+    await writeFile(code, String(login.value.recoveryCode), { mode: 0o600 });
+    const recovered = await machine.run(
+      "device",
+      "recover",
+      "--recovery-code-file",
+      code,
+    );
+    expect(recovered.exitCode).toBe(0);
+    await rm(deviceMetadataPath(machine.path("."), pin));
+    await request();
+    await request();
+    for (const deviceId of requests) server.activate(deviceId);
+
+    server.signInAs(grace);
+    await machine.run("login");
+    server.signInAs(ada);
+    await machine.run("login");
+    expect(await machine.recordedDevice()).toBe(
+      String(recovered.value.deviceId),
+    );
+  }, 30_000);
+
   test("an approved request completes after a newer one replaced it", async () => {
     const server = createServer();
     server.addDevice(ada);

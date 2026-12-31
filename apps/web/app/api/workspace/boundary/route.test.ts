@@ -157,6 +157,31 @@ test("explicit dev fixture mode still serves the e2e boundary", async () => {
   }
 });
 
+test.each([429, 503])(
+  "a workspace endpoint answering %d is unavailable, not a browser without a Device",
+  async (status) => {
+    const restoreEnv = withoutWorkspaceEnv();
+    const restoreFetch = stubUpstream((url) => {
+      if (url.includes("/api/v1/session"))
+        return Response.json({ user: { id: "user-1", name: "Real Person" } });
+      if (url.includes("/api/v1/capabilities"))
+        return Response.json({ serverProfileId: "profile-1" });
+      if (url.includes("/api/v1/workspace/boundary"))
+        return new Response("busy", { status });
+      return undefined;
+    });
+    try {
+      const response = await GET(boundaryRequest());
+      const body = (await response.json()) as BoundaryBody;
+      expect(body.connection).toBe("offline");
+      expect(body.session?.userId).toBe("user-1");
+    } finally {
+      restoreFetch();
+      restoreEnv();
+    }
+  },
+);
+
 test("a failed workspace endpoint keeps a verified session but no resources", async () => {
   const restoreEnv = withoutWorkspaceEnv();
   const restoreFetch = stubUpstream((url) => {
