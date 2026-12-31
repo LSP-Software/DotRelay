@@ -7848,6 +7848,67 @@ describe("publication baseline reconciliation", () => {
     expect(pushed.stderr).not.toContain("deletion_requires_approval");
   });
 
+  test("a push after an unconfirmed one still publishes its own changes", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/dotenv`;
+    const push = (offline: boolean) =>
+      run(
+        [
+          "push",
+          "--profile",
+          "relay",
+          "--environment",
+          ids.environment,
+          "--from",
+          input,
+          "--classify",
+          "ADDED=shared",
+          "--no-input",
+          "--json",
+        ],
+        {
+          ...runtime,
+          gitTrackingProbe: gitOutside,
+          fetch: async (target, init) => {
+            const request = new Request(target as never, init);
+            const { pathname } = new URL(request.url);
+            if (pathname.endsWith("/finalize")) {
+              if (offline) throw new TypeError("connection lost");
+              finalized.push(await request.clone().text());
+            }
+            return runtime.fetch(request);
+          },
+        },
+      );
+    const finalized: string[] = [];
+    const pulled = await run(
+      [
+        "pull",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--output",
+        input,
+        "--no-input",
+        "--json",
+      ],
+      { ...runtime, gitTrackingProbe: gitOutside },
+    );
+    expect(pulled.exitCode).toBe(0);
+    await Bun.write(input, "API_TOKEN=two\n");
+    const lost = await push(true);
+    expect(JSON.parse(lost.stderr).code).toBe("publication_uncertain");
+    await Bun.write(input, "API_TOKEN=two\nADDED=1\n");
+    const pushed = await push(false);
+    expect(pushed.stderr).toBe("");
+    // The earlier publication is settled first, then this one goes out.
+    expect(JSON.parse(pushed.stdout)).toMatchObject({ message: "Published" });
+    expect(new Set(finalized).size).toBe(2);
+    const unchanged = await push(false);
+    expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
+  });
+
   test("a same-value conflict under --no-input leaves the file and baseline untouched", async () => {
     const { runtime, firstWire, secondWire } = await seededRuntime([
       {

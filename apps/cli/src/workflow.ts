@@ -53,6 +53,7 @@ import {
   pendingActionsField,
   preparePublicationBaseline,
   publish,
+  settleEarlierPublication,
   resolveRollbackTarget,
   resolveVariableReferences,
   shareEnvironmentWithPeerDevices,
@@ -110,6 +111,9 @@ const readDotenvInput = async (inputPath: string): Promise<string> => {
     );
   return bytes.toString("utf8");
 };
+
+const EARLIER_PUBLISH_SETTLED =
+  "An earlier publish the server hadn't confirmed has now gone through.";
 
 // Member names for "by <name>" in history. A failed lookup only drops the
 // names; the verified history still renders.
@@ -538,7 +542,11 @@ export const runProtectedWorkflow = async (
     const warnings: string[] = [];
     const tracked = await trackedInputWarning(options, inputPath);
     if (tracked) warnings.push(tracked);
-    const synced = await syncWorkflow(options, parsed);
+    let synced = await syncWorkflow(options, parsed);
+    if (await settleEarlierPublication(synced)) {
+      warnings.push(EARLIER_PUBLISH_SETTLED);
+      synced = await syncWorkflow(options, parsed, { quiet: true });
+    }
     const prepared = await preparePublicationBaseline(
       options,
       synced,
@@ -594,8 +602,13 @@ export const runProtectedWorkflow = async (
       : result;
   }
   if (parsed.command === "rollback") {
-    const synced = await syncWorkflow(options, parsed);
+    let synced = await syncWorkflow(options, parsed);
     const terminalOutput = options.terminal?.output ?? process.stderr;
+    if (await settleEarlierPublication(synced)) {
+      if (!parsed.json)
+        terminalOutput.write(`${note(EARLIER_PUBLISH_SETTLED)}\n`);
+      synced = await syncWorkflow(options, parsed, { quiet: true });
+    }
     // The target Revision comes from the command line or, interactively,
     // from the rendered history, so an operator never has to lift internal
     // ids out of a JSON dump; automation still passes them explicitly.
