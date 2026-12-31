@@ -7669,8 +7669,10 @@ describe("publication baseline reconciliation", () => {
       readonly hasDraftChange: boolean;
       readonly tombstone?: boolean;
     }>[],
-    /** Signs the second Revision as another Device of this account. */
+    /** Signs the last Revision as another Device of this account. */
     peer?: Awaited<ReturnType<typeof generateSigningKeyPair>>,
+    /** Changes for a third Revision; this Device then signs the second. */
+    third?: typeof second,
   ) => {
     const peerId = "bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc";
     const bootstrap = await createDeviceBootstrap({
@@ -7721,10 +7723,6 @@ describe("publication baseline reconciliation", () => {
       ids.environment,
       new Uint8Array(48),
     );
-    const firstObject = first.stagedObjects.find(
-      (object) => object.objectId === first.request.revision.protocolObjectId,
-    );
-    if (!firstObject) throw new Error("revision object is missing");
     const chainedVariables = new Map<
       string,
       {
@@ -7751,34 +7749,40 @@ describe("publication baseline reconciliation", () => {
         },
       ],
     ]);
-    for (const variable of second)
-      chainedVariables.set(variable.id, {
-        id: variable.id,
-        name: variable.name,
-        description: "",
-        ownership: "SHARED_VALUE",
-        value: variable.value,
-        required: true,
-        hasDraftChange: variable.hasDraftChange,
-        ...(variable.tombstone ? { tombstone: true } : {}),
-      });
-    const chained = await createPublicationArtifacts(
-      [...chainedVariables.values()],
-      {
-        ...baseContext,
-        ...(peer
-          ? { actorDeviceId: peerId, signingPrivateKey: peer.privateKey }
-          : {}),
-        expectedHeadId: first.request.revision.id,
-        expectedHeadHash: await sha384(firstObject.bytes),
-        mutation: "MANIFEST_UPDATE",
-      },
-    );
-    const secondWire = await revisionWireFor(
-      chained,
-      first.request.revision.id,
-      firstWire.digest,
-    );
+    const chain = async (
+      changes: typeof second,
+      parent: Awaited<ReturnType<typeof revisionWireFor>>,
+      signer: typeof peer,
+    ) => {
+      for (const [id, variable] of chainedVariables)
+        chainedVariables.set(id, { ...variable, hasDraftChange: false });
+      for (const variable of changes)
+        chainedVariables.set(variable.id, {
+          id: variable.id,
+          name: variable.name,
+          description: "",
+          ownership: "SHARED_VALUE",
+          value: variable.value,
+          required: true,
+          hasDraftChange: variable.hasDraftChange,
+          ...(variable.tombstone ? { tombstone: true } : {}),
+        });
+      const chained = await createPublicationArtifacts(
+        [...chainedVariables.values()],
+        {
+          ...baseContext,
+          ...(signer
+            ? { actorDeviceId: peerId, signingPrivateKey: signer.privateKey }
+            : {}),
+          expectedHeadId: parent.id,
+          expectedHeadHash: parent.digest,
+          mutation: "MANIFEST_UPDATE",
+        },
+      );
+      return revisionWireFor(chained, parent.id, parent.digest);
+    };
+    const secondWire = await chain(second, firstWire, third ? undefined : peer);
+    const thirdWire = third ? await chain(third, secondWire, peer) : null;
     const runtime = await setup({
       bootstrap,
       signingTrustKeys: [
@@ -7805,7 +7809,7 @@ describe("publication baseline reconciliation", () => {
           }
         : {}),
     });
-    return { runtime, firstWire, secondWire };
+    return { runtime, firstWire, secondWire, thirdWire };
   };
 
   test("a pulled baseline keeps a teammate's addition when pushing an unrelated edit", async () => {
@@ -7944,27 +7948,41 @@ describe("publication baseline reconciliation", () => {
     expect(pushed.stderr).not.toContain("three");
   });
 
-  // A first push records an empty Environment as the file's baseline, so the
-  // names it added are in no baseline when the file is pushed again.
-  const afterFirstPush = async (source: string, teammate: boolean) => {
-    const peer = await generateSigningKeyPair();
-    const { runtime, firstWire, secondWire } = await seededRuntime(
-      [
-        {
-          id: apiToken,
-          name: "API_TOKEN",
-          value: "newer",
-          hasDraftChange: true,
-        },
-      ],
-      teammate ? peer : undefined,
+  const token = (value: string | null) => ({
+    id: apiToken,
+    name: "API_TOKEN",
+    value,
+    hasDraftChange: true,
+    ...(value === null ? { tombstone: true } : {}),
+  });
+
+  // Pushes a file from a baseline before the last Revisions. A first push
+  // records an empty Environment as the baseline, so the names it added are
+  // in no baseline when the file is pushed again; a pull records a Revision.
+  const pushAgain = async (
+    source: string,
+    history: Readonly<{
+      readonly second: string | null;
+      readonly third?: string | null;
+      readonly teammate: boolean;
+    }>,
+    baseline: "empty" | "first" | "head" = "empty",
+    answers?: (question: string) => string,
+  ) => {
+    const { runtime, firstWire, secondWire, thirdWire } = await seededRuntime(
+      [token(history.second)],
+      history.teammate ? await generateSigningKeyPair() : undefined,
+      history.third === undefined ? undefined : [token(history.third)],
     );
+    const head = thirdWire ?? secondWire;
     const input = `${runtime.stateDirectory}/first.env`;
+    const anchor = baseline === "first" ? firstWire : head;
     await writePublicationBaseline(runtime.stateDirectory, {
       environmentId: ids.environment,
       inputPath: input,
-      revisionId: ids.environment,
-      headHash: "0".repeat(96),
+      revisionId: baseline === "empty" ? ids.environment : anchor.id,
+      headHash:
+        baseline === "empty" ? "0".repeat(96) : bytesToHex(anchor.digest),
     });
     await Bun.write(input, source);
     let finalized = 0;
@@ -7972,10 +7990,10 @@ describe("publication baseline reconciliation", () => {
       environmentId: ids.environment,
       trustedRevisionId: ids.environment,
       trustedRevisionHash: new Uint8Array(48),
-      currentHeadId: secondWire.id,
-      currentHeadHash: secondWire.digest,
+      currentHeadId: head.id,
+      currentHeadHash: head.digest,
       projectEpoch: 1n,
-      revisions: [firstWire, secondWire],
+      revisions: [firstWire, secondWire, ...(thirdWire ? [thirdWire] : [])],
       nextCursor: null,
     });
     const pushed = await run(
@@ -7988,13 +8006,18 @@ describe("publication baseline reconciliation", () => {
         "--from",
         input,
         "--classify",
+        "API_TOKEN=shared",
+        "--classify",
         "ADDED=shared",
-        "--no-input",
+        ...(answers ? [] : ["--no-input"]),
         "--json",
       ],
       {
         ...runtime,
         gitTrackingProbe: gitOutside,
+        ...(answers
+          ? { prompt: async (question: string) => answers(question) }
+          : {}),
         fetch: async (target, init) => {
           const request = new Request(target as never, init);
           if (new URL(request.url).pathname.endsWith("/finalize"))
@@ -8006,11 +8029,73 @@ describe("publication baseline reconciliation", () => {
     return { pushed, finalized };
   };
 
+  for (const { made, history, baseline } of [
+    { made: "a deletion", history: { second: null }, baseline: "empty" },
+    {
+      made: "a change back to the pulled Value",
+      history: { second: "mine", third: "one" },
+      baseline: "first",
+    },
+  ] as const)
+    test(`pushing a file again doesn't undo ${made} made elsewhere`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\nADDED=1\n",
+        { ...history, teammate: true },
+        baseline,
+      );
+      expect(finalized).toBe(0);
+      const diagnostic = JSON.parse(pushed.stderr);
+      expect(diagnostic.code).toBe("variable_conflict");
+      expect(String(diagnostic.detail)).toContain("API_TOKEN");
+    });
+
+  for (const { choice, lanes } of [
+    { choice: "local", lanes: 4 },
+    { choice: "remote", lanes: 2 },
+  ])
+    test(`keeping the ${choice} side of a deletion made elsewhere publishes that choice`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\nADDED=1\n",
+        { second: null, teammate: true },
+        "empty",
+        (question) => (question.includes("API_TOKEN") ? choice : "y"),
+      );
+      expect(finalized).toBe(1);
+      // ADDED is new either way; API_TOKEN comes back only when asked for.
+      expect(JSON.parse(pushed.stdout)).toMatchObject({ lanes });
+    });
+
+  for (const { name, history } of [
+    { name: "restores a Value", history: { second: "mine", third: "one" } },
+    { name: "adds a deleted name", history: { second: "mine", third: null } },
+  ] as const)
+    test(`a file pulled after a teammate's change ${name} on purpose`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\n",
+        { ...history, teammate: true },
+        "head",
+      );
+      expect(pushed.stderr).toBe("");
+      expect(finalized).toBe(1);
+    });
+
+  for (const baseline of ["empty", "first"] as const)
+    test(`pushing an unchanged file again has nothing to publish (${baseline} baseline)`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\n",
+        { second: "mine", teammate: false },
+        baseline,
+      );
+      expect(pushed.stderr).toBe("");
+      expect(JSON.parse(pushed.stdout).message).toContain("up to date");
+      expect(finalized).toBe(0);
+    });
+
   test("pushing a file again doesn't undo a change made elsewhere since the first push", async () => {
-    const { pushed, finalized } = await afterFirstPush(
-      "API_TOKEN=one\nADDED=1\n",
-      true,
-    );
+    const { pushed, finalized } = await pushAgain("API_TOKEN=one\nADDED=1\n", {
+      second: "newer",
+      teammate: true,
+    });
     expect(finalized).toBe(0);
     const diagnostic = JSON.parse(pushed.stderr);
     expect(diagnostic.category).toBe("conflict");
@@ -8018,10 +8103,10 @@ describe("publication baseline reconciliation", () => {
   });
 
   test("pushing a file again publishes this Device's own later edit", async () => {
-    const { pushed, finalized } = await afterFirstPush(
-      "API_TOKEN=edited\n",
-      false,
-    );
+    const { pushed, finalized } = await pushAgain("API_TOKEN=edited\n", {
+      second: "newer",
+      teammate: false,
+    });
     expect(pushed.stderr).toBe("");
     expect(finalized).toBe(1);
   });
