@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ParsedArguments } from "./args";
@@ -79,10 +80,13 @@ export {
 } from "./workflow-device-enrollment";
 
 // The dotenv file push, init and diff read; a missing file names the path
-// and the way to point the command at another one.
+// and the way to point the command at another one. Bytes that aren't UTF-8
+// would become replacement characters inside a Value and be published that
+// way, so the file is refused.
 const readDotenvInput = async (inputPath: string): Promise<string> => {
+  let bytes: Buffer;
   try {
-    return await readFile(inputPath, "utf8");
+    bytes = await readFile(inputPath);
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
     throw new CliError(
@@ -94,6 +98,17 @@ const readDotenvInput = async (inputPath: string): Promise<string> => {
       "input_read_failed",
     );
   }
+  const utf16 =
+    (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+    (bytes[0] === 0xfe && bytes[1] === 0xff);
+  if (utf16 || !isUtf8(bytes))
+    throw new CliError(
+      "local-io",
+      `couldn't read ${inputPath} because it ${utf16 ? "is saved as UTF-16, as Windows PowerShell does by default" : "isn't saved as UTF-8"}. Save it as UTF-8 in your editor, then try again.`,
+      {},
+      "input_not_utf8",
+    );
+  return bytes.toString("utf8");
 };
 
 // Member names for "by <name>" in history. A failed lookup only drops the

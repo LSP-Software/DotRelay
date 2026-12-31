@@ -454,7 +454,8 @@ of it. A pulled file is still data for a dotenv loader: do not `source` it in a 
 expand references in double-quoted Values; use `dotrelay run` to start a command with the Values.
 Inside double quotes `\n`, `\r`, `\t`, `\\`, `\"`, and `` \` `` are decoded, and so is `\$`
 before anything that is not a reference, since every reader takes it as a plain `$`. Any other
-backslash sequence, such as `"C:\Users"`, is kept as written. Parse errors name the file.
+backslash sequence, such as `"C:\Users"`, is kept as written. Parse errors name the file. `push`,
+`init` and `diff` refuse a file that isn't UTF-8, such as one Windows PowerShell wrote with `>`.
 
 `run [--environment <label>] -- <command> [<argument>…]` decrypts the Environment in memory and
 starts the command with the Values as environment variables. Nothing is written to disk. Values

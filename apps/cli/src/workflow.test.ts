@@ -8252,6 +8252,45 @@ describe("publication baseline reconciliation", () => {
     expect(String(diagnostic.detail)).toContain("--from");
   });
 
+  test("push refuses a file that isn't UTF-8 instead of guessing at Values", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/encoded.env`;
+    for (const [bytes, encoding] of [
+      // What PowerShell 5.1 writes for `"A=1" > .env`.
+      [
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from("A=1\r\n", "utf16le"),
+        ]),
+        "UTF-16",
+      ],
+      [Buffer.from("PASSWORD=caf\xe9!\n", "latin1"), "UTF-8"],
+    ] as const) {
+      await Bun.write(input, bytes);
+      const pushed = await run(
+        [
+          "push",
+          "--profile",
+          "relay",
+          "--environment",
+          ids.environment,
+          "--from",
+          input,
+          "--no-input",
+          "--force",
+          "--json",
+        ],
+        { ...runtime, gitTrackingProbe: gitOutside },
+      );
+      expect(pushed.exitCode).not.toBe(0);
+      const diagnostic = JSON.parse(pushed.stderr);
+      expect(diagnostic.code).toBe("input_not_utf8");
+      expect(String(diagnostic.detail)).toContain(input);
+      expect(String(diagnostic.detail)).toContain(encoding);
+      expect(pushed.stderr).not.toContain("caf");
+    }
+  });
+
   test("pull --force keeps unpushed local edits unless --discard-local is given", async () => {
     const { runtime, firstWire, secondWire } = await seededRuntime([
       {
