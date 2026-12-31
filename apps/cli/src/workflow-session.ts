@@ -18,6 +18,8 @@ import {
   openOwnedUserValueKey,
   openProjectEpochGrant,
   ProjectEpochGrantVerificationError,
+  isSignedByTrustedKey,
+  type UserAccountTrust,
   openProjectEpochKeyChain,
   type PublicationContext,
   parseAccountKeyEnvelope,
@@ -29,6 +31,7 @@ import {
 import {
   bytesToUuid,
   encodeProtocolObject,
+  parseProtocolObject,
   sha384,
   sha384ToHex,
   uuidToBytes,
@@ -65,6 +68,7 @@ import {
   createDeviceAdmin,
   deviceProofOption,
   fromBase64,
+  hexToBytes,
   historySigningKeys,
   opaqueEnvironmentId,
   parseBoundary,
@@ -120,6 +124,37 @@ export const missingProjectKeyNotice = (
 // invocation; in-process callers that reuse one options object across runs
 // (test harnesses) share the memo, which is the intended behaviour.
 const createdEnvironmentByInvocation = new WeakMap<object, string>();
+
+// The signing keys of teammates the user hasn't confirmed, as the service and
+// their own rosters report them. They only say who sent a key, never that it
+// can be used.
+const unconfirmedSigningKeys = (
+  boundary: Boundary,
+  users: ReadonlyMap<string, UserAccountTrust>,
+): Uint8Array[] => {
+  const unconfirmed = (userId: string): boolean => {
+    const user = users.get(userId);
+    return (
+      userId !== boundary.session.userId &&
+      !(user?.status === "verified" && user.confirmed)
+    );
+  };
+  return [
+    ...boundary.signingTrustDevices
+      .filter((device) => unconfirmed(device.userId))
+      .flatMap((device) => {
+        try {
+          return [hexToBytes(device.signingPublicKey)];
+        } catch {
+          return [];
+        }
+      }),
+    ...[...users.values()]
+      .filter((user) => unconfirmed(user.userId))
+      .flatMap((user) => user.roster?.devices ?? [])
+      .map((device) => device.signingPublicKey),
+  ];
+};
 
 export const loadWorkflowSession = async (
   options: WorkflowOptions,
@@ -550,27 +585,35 @@ export const loadWorkflowSession = async (
     );
     epochEnvelopePublished = true;
   } else if (epochKey === undefined && boundary.epochGrant) {
+    const grant = fromBase64(boundary.epochGrant, "project epoch grant");
+    const verification = projectGrantVerification(
+      boundary,
+      deviceId,
+      options.profile.pin.serverProfileId,
+      await exportSigningPublicKey(deviceSigningPublicKey),
+    );
     try {
       epochKey = await openProjectEpochGrant(
-        fromBase64(boundary.epochGrant, "project epoch grant"),
+        grant,
         keys.encryptionPrivateKey,
-        projectGrantVerification(
-          boundary,
-          deviceId,
-          options.profile.pin.serverProfileId,
-          await exportSigningPublicKey(deviceSigningPublicKey),
-        ),
+        verification,
       );
     } catch (error) {
       // A new member's first key comes from a teammate they haven't confirmed
       // yet. The key stays unopened, but the commands that show and confirm
-      // that teammate's fingerprint must still run.
-      const unconfirmed = [...accountTrust.resolution.users.values()].some(
-        (user) =>
-          user.userId !== boundary.session.userId &&
-          !(user.status === "verified" && user.confirmed),
-      );
-      if (!(error instanceof ProjectEpochGrantVerificationError && unconfirmed))
+      // that teammate's fingerprint must still run. Confirming someone fixes
+      // nothing when the signer is already trusted, or is nobody known.
+      if (
+        !(error instanceof ProjectEpochGrantVerificationError) ||
+        (await isSignedByTrustedKey(
+          parseProtocolObject(grant),
+          verification.trustedSigningKeys,
+        )) ||
+        !(await isSignedByTrustedKey(
+          parseProtocolObject(grant),
+          unconfirmedSigningKeys(boundary, accountTrust.resolution.users),
+        ))
+      )
         throw error;
       if (
         parsed.command !== "team" ||
