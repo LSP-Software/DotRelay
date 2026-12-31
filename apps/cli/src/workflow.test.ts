@@ -5241,6 +5241,111 @@ describe("protected CLI workflows", () => {
     ).toBeNull();
   });
 
+  // A server that keeps rotations like the real one: a new code retires the
+  // old, and repeating an operation answers with its first result.
+  const rotatingService = (runtime: Awaited<ReturnType<typeof setup>>) => {
+    let active = "old";
+    let reachable = true;
+    let loseReply = false;
+    let dropAfterReply = false;
+    const seen = new Set<string>();
+    const admin: StrictJsonClient = {
+      get: async (path, fields) => {
+        if (path !== "/api/v1/account-keys/wrappers")
+          return runtime.admin.get(path, fields);
+        if (!reachable) throw new Error("offline");
+        return {
+          wrappers: [
+            { wrapperId: active, type: "recovery-code", object: "AA" },
+          ],
+        };
+      },
+      post: async (path, body, fields, options) => {
+        if (path !== "/api/v1/account-keys/wrappers")
+          return runtime.admin.post(path, body, fields, options);
+        const idempotent = seen.has(String(body.operationId));
+        seen.add(String(body.operationId));
+        if (!idempotent) active = String(body.wrapperId);
+        if (loseReply) {
+          loseReply = false;
+          if (dropAfterReply) reachable = false;
+          throw new Error("lost response");
+        }
+        return { wrapperId: body.wrapperId, idempotent };
+      },
+    };
+    return {
+      backup: async () => {
+        const result = await run(
+          ["device", "backup", "--profile", "relay", "--no-input", "--json"],
+          { ...runtime, admin, fetch: async () => Response.json({}) },
+        );
+        return {
+          ...result,
+          report: JSON.parse(result.stdout || result.stderr) as Record<
+            string,
+            unknown
+          >,
+        };
+      },
+      active: () => active,
+      loseReply: () => {
+        loseReply = true;
+      },
+      // The server handles the next post, then nothing gets through.
+      dropConnection: () => {
+        loseReply = true;
+        dropAfterReply = true;
+      },
+      reconnect: () => {
+        reachable = true;
+        dropAfterReply = false;
+      },
+      rotateElsewhere: () => {
+        active = "rotated-elsewhere";
+      },
+    };
+  };
+
+  test("device backup shows the new code when only the reply was lost", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.loseReply();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(0);
+    expect(report.recoveryCode).toBeString();
+    expect(report.wrapperId).toBe(service.active());
+  });
+
+  test("device backup doesn't vouch for the old code when it can't check", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.dropConnection();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).not.toBe(0);
+    expect(service.active()).not.toBe("old");
+    expect(String(report.detail)).not.toContain("still works");
+    expect(String(report.detail)).toContain("dotrelay device backup");
+  });
+
+  test("device backup never shows a code another device replaced", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.dropConnection();
+    await service.backup();
+    service.reconnect();
+    service.rotateElsewhere();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(0);
+    expect(report.wrapperId).toBe(service.active());
+  });
+
   test("device setup does not publish when the local key cannot be saved", async () => {
     const runtime = await setup();
     const service = accountKeyService(runtime.admin);

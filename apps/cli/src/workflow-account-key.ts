@@ -227,8 +227,8 @@ export const clearPresentedRecoveryCode = async (
 const publishRecoveryWrapper = async (
   admin: StrictJsonClient,
   pending: PendingRecoveryCode,
-): Promise<void> => {
-  await admin.post(
+): Promise<"published" | "replaced"> => {
+  const result = await admin.post(
     "/api/v1/account-keys/wrappers",
     {
       operationId: pending.operationId,
@@ -243,6 +243,41 @@ const publishRecoveryWrapper = async (
     ["wrapperId", "idempotent"],
     { idempotencyKey: pending.operationId },
   );
+  if (result.idempotent !== true) return "published";
+  // The server had this code already. Another device may have replaced it
+  // since, and then showing it would hand the person a code that opens
+  // nothing.
+  return (await isActiveCode(admin, pending)) ? "published" : "replaced";
+};
+
+const isActiveCode = async (
+  admin: StrictJsonClient,
+  pending: PendingRecoveryCode,
+): Promise<boolean> =>
+  (await fetchActiveWrappers(admin)).some(
+    (wrapper) => wrapper.wrapperId === pending.wrapperId,
+  );
+
+// A rotation retires the old code on the server, so a lost reply must never
+// be reported as "the old code still works" without asking the server.
+const publishRotatedCode = async (
+  admin: StrictJsonClient,
+  pending: PendingRecoveryCode,
+): Promise<"published" | "replaced"> => {
+  try {
+    return await publishRecoveryWrapper(admin, pending);
+  } catch {
+    const active = await isActiveCode(admin, pending).catch(() => null);
+    if (active) return "published";
+    throw new CliError(
+      "transient",
+      active === false
+        ? "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code."
+        : "Couldn't confirm whether the new recovery code reached the server. If it did, your old recovery code no longer works, so don't rely on it. Run dotrelay device backup again to get the new code.",
+      {},
+      "recovery_code_not_published",
+    );
+  }
 };
 
 const pendingFromWrapper = async (
@@ -296,25 +331,21 @@ export const createRecoveryCodeBackup = async (
       "account_key_setup_pending",
     );
   if (pending?.purpose === "rotation") {
-    if (!wrappers.some((wrapper) => wrapper.wrapperId === pending.wrapperId)) {
-      try {
-        await publishRecoveryWrapper(authorized.admin, pending);
-      } catch {
-        throw new CliError(
-          "transient",
-          "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code.",
-          {},
-          "recovery_code_not_published",
-        );
-      }
+    const outcome = wrappers.some(
+      (wrapper) => wrapper.wrapperId === pending.wrapperId,
+    )
+      ? "published"
+      : await publishRotatedCode(authorized.admin, pending);
+    if (outcome === "published") {
+      markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
+      return {
+        recoveryCode: pending.recoveryCode,
+        wrapperId: pending.wrapperId,
+        message:
+          "Your new recovery code is active and the old one no longer works. This code is shown only once, so store it somewhere safe.",
+      };
     }
-    markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
-    return {
-      recoveryCode: pending.recoveryCode,
-      wrapperId: pending.wrapperId,
-      message:
-        "Your new recovery code is active and the old one no longer works. This code is shown only once, so store it somewhere safe.",
-    };
+    await clearPresentedRecoveryCode(options, authorized.deviceId);
   }
   const recoveryCode = generateRecoveryCode();
   const wrapper = await createAccountKeyWrapper({
@@ -335,16 +366,7 @@ export const createRecoveryCodeBackup = async (
     "rotate",
   );
   await writePendingRecoveryCode(options, authorized.deviceId, next);
-  try {
-    await publishRecoveryWrapper(authorized.admin, next);
-  } catch {
-    throw new CliError(
-      "transient",
-      "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code.",
-      {},
-      "recovery_code_not_published",
-    );
-  }
+  await publishRotatedCode(authorized.admin, next);
   markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
   return {
     recoveryCode: next.recoveryCode,
@@ -808,7 +830,17 @@ export const setupDeviceAccountKey = async (
       );
     if (!wrappers.some((wrapper) => wrapper.wrapperId === pending.wrapperId)) {
       try {
-        await publishRecoveryWrapper(authorized.admin, pending);
+        if (
+          (await publishRecoveryWrapper(authorized.admin, pending)) ===
+          "replaced"
+        ) {
+          await clearPresentedRecoveryCode(options, authorized.deviceId);
+          return {
+            deviceId: authorized.deviceId,
+            message:
+              "This device holds your account key, and your account has a newer recovery code. Nothing to set up. If you didn't save that code, run dotrelay device backup to make a new one.",
+          };
+        }
       } catch (error) {
         if (error instanceof CliError && error.code === "state_conflict") {
           await storage.clearAccountKey(scope);
