@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import {
+  createCliDeviceStorage,
+  createDeviceBootstrap,
+  uuidToBytes,
+} from "@dotrelay/client";
 import { createCapabilitiesDocument } from "@dotrelay/contracts";
+import type { CredentialStore } from "./credentials";
+import { createFileDeviceRecordStore } from "./device-storage";
 import type { NetworkPolicy } from "./network";
 import {
   addServerProfile,
@@ -432,6 +439,28 @@ describe("CLI Server Profile catalog", () => {
       `${JSON.stringify({ id: "x", hash: "00", serverProfileId: current.serverProfileId })}\n`,
     );
     await writeFile(device, "{}\n");
+    const secrets = new Map<string, Uint8Array>();
+    const credentials: CredentialStore = {
+      get: async (service, account) =>
+        secrets.get(`${service} ${account}`)?.slice() ?? null,
+      set: async (service, account, secret) => {
+        secrets.set(`${service} ${account}`, secret.slice());
+      },
+      delete: async (service, account) => {
+        secrets.delete(`${service} ${account}`);
+      },
+    };
+    const deviceStorage = (server: typeof current) =>
+      createCliDeviceStorage(
+        { origin: server.origin, serverProfileId: server.serverProfileId },
+        credentials,
+        { recordStore: createFileDeviceRecordStore(directory) },
+      );
+    const enrolled = await createDeviceBootstrap({
+      pin: { origin: current.origin, serverProfileId: current.serverProfileId },
+      userId: crypto.randomUUID(),
+    });
+    await deviceStorage(current).save(enrolled.bundle);
     try {
       await addServerProfile(store, "work", current.origin, {
         fetch: async () => Response.json(current),
@@ -450,7 +479,10 @@ describe("CLI Server Profile catalog", () => {
         approve: async (statement) => {
           expect(statement).toContain("instead of https://relay.example");
           expect(statement).toContain("Trust work at https://moved.example");
-          expect(statement).toContain("Your device keys are kept");
+          expect(statement).toContain(
+            "they only work with https://relay.example",
+          );
+          expect(statement).toContain("your recovery code");
           return true;
         },
         catalogContents: async () => Bun.file(path).text(),
@@ -471,6 +503,19 @@ describe("CLI Server Profile catalog", () => {
       ).toBe(1);
       expect(await Bun.file(head).exists()).toBe(false);
       expect(await Bun.file(device).exists()).toBe(true);
+      // The keys stay bound to the old address, as the statement warns.
+      await expect(
+        deviceStorage(moved).load({
+          pin: rebound.profile.pin,
+          deviceId: uuidToBytes(enrolled.deviceId),
+        }),
+      ).rejects.toThrow();
+      await expect(
+        deviceStorage(current).load({
+          pin: enrolled.bundle.pin,
+          deviceId: uuidToBytes(enrolled.deviceId),
+        }),
+      ).resolves.toBeDefined();
     } finally {
       const { rm } = await import("node:fs/promises");
       await rm(directory, { recursive: true, force: true });

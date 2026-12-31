@@ -210,8 +210,9 @@ worktree context into the state directory before replacing it, and it never dele
 keys or trusted Revision history. `--no-input` requires `--force`.
 
 `dotrelay profile rebind <name> <origin>` re-pins a saved profile after its origin or server
-identity moves. The approval names the previous and next origin and server profile id, keeps
-Device keys, and resets trusted Revision continuity (saved heads and publication baselines) only
+identity moves. The approval names the previous and next origin and server profile id. Device
+keys are kept, but they are bound to the old origin: at the new one, this machine needs the
+Recovery Code or another enrolled Device. The rebind resets trusted Revision continuity (saved heads and publication baselines) only
 for Environments whose saved head was verified against that profile's previous server profile id.
 Saved heads of other profiles, and older saved heads that do not record a server profile id, are
 kept. `--no-input` requires `--force`.
@@ -603,7 +604,10 @@ and self-starts the enrollment, and one of the User's existing Devices (which ma
 one) approves it. A browser has no way to hand its request to another Device, so it doesn't
 enroll: it unlocks with the account's recovery code, which creates its Device.
 `device enroll` bootstraps the first Device, or self-starts that enrollment when the User
-already has one; the explicit form is `device begin --output <request>`. Move the signed
+already has one; the explicit form is `device begin --output <request>`. On a machine that is
+already an active Device of the signed-in User, `device enroll` changes nothing and `device begin`
+is refused, so neither replaces a working Device. A machine that signs in to several accounts
+keeps each account's Device and finds it again after switching back. Move the signed
 request artifact to an existing authorized installation and run `device approve --from
 <request>`, which activates the new Device. Return the request artifact to the new
 installation and run `device complete --from <request>`.

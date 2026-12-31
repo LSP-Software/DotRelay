@@ -306,7 +306,7 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelpEntry>> = {
   },
   "profile rebind": {
     about:
-      "Point a saved server profile at a server that moved to a new address or was restored. The command shows the old and new address and server identity. Device keys are kept. Trusted revision history is reset only for environments whose history no longer verifies.",
+      "Point a saved server profile at a server that moved to a new address or was restored. The command shows the old and new address and server identity. Device keys are kept but only work with the old address: at the new one this machine needs your recovery code or another device of yours. Trusted revision history is reset only for environments whose history no longer verifies.",
     positional: [
       "<name>  The name of a saved profile.",
       "<origin>  The new address to pin. Without a scheme, https is used.",
