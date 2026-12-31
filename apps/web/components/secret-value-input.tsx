@@ -5,6 +5,7 @@ import {
   type ClipboardEvent,
   type ComponentProps,
   useLayoutEffect,
+  useReducer,
   useRef,
   useState,
 } from "react";
@@ -63,10 +64,15 @@ export const SecretValueInput = ({
   const multiline = LINE_BREAK.test(value);
   const asTextarea = multiline && type !== "password";
   const locked = multiline && type === "password";
+  // Runs after every render, not only when `value` changes: the editor can
+  // refuse an edit and keep the Value, and the field must show that Value.
+  // A textarea reports a CRLF as \n.
+  const [, resync] = useReducer((count: number) => count + 1, 0);
   useLayoutEffect(() => {
     const input = ref.current;
-    if (input && input.value !== value) input.value = value;
-  }, [value, asTextarea]);
+    const shown = asTextarea ? value.replace(/\r\n?/g, "\n") : value;
+    if (input && input.value !== shown) input.value = shown;
+  });
   // Gaining or losing the last line break swaps the element, so the caret
   // moves to the new one instead of dropping the user's next keystrokes.
   useLayoutEffect(() => {
@@ -86,6 +92,7 @@ export const SecretValueInput = ({
     onValueChange(
       value.includes("\r\n") ? next.replaceAll("\n", "\r\n") : next,
     );
+    resync();
   };
   const paste = (event: ClipboardEvent<HTMLInputElement>) => {
     const text = event.clipboardData
