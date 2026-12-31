@@ -7877,6 +7877,124 @@ describe("publication baseline reconciliation", () => {
     expect(pushed.stderr).not.toContain("deletion_requires_approval");
   });
 
+  test("a push after an unconfirmed one still publishes its own changes", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/dotenv`;
+    const push = (offline: boolean) =>
+      run(
+        [
+          "push",
+          "--profile",
+          "relay",
+          "--environment",
+          ids.environment,
+          "--from",
+          input,
+          "--classify",
+          "ADDED=shared",
+          "--no-input",
+          "--json",
+        ],
+        {
+          ...runtime,
+          gitTrackingProbe: gitOutside,
+          fetch: async (target, init) => {
+            const request = new Request(target as never, init);
+            const { pathname } = new URL(request.url);
+            if (pathname.endsWith("/finalize")) {
+              if (offline) throw new TypeError("connection lost");
+              finalized.push(await request.clone().text());
+            }
+            return runtime.fetch(request);
+          },
+        },
+      );
+    const finalized: string[] = [];
+    const pulled = await run(
+      [
+        "pull",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--output",
+        input,
+        "--no-input",
+        "--json",
+      ],
+      { ...runtime, gitTrackingProbe: gitOutside },
+    );
+    expect(pulled.exitCode).toBe(0);
+    await Bun.write(input, "API_TOKEN=two\n");
+    const lost = await push(true);
+    expect(JSON.parse(lost.stderr).code).toBe("publication_uncertain");
+    await Bun.write(input, "API_TOKEN=two\nADDED=1\n");
+    const pushed = await push(false);
+    expect(pushed.stderr).toBe("");
+    // The earlier publication is settled first, then this one goes out.
+    expect(JSON.parse(pushed.stdout)).toMatchObject({ message: "Published" });
+    expect(new Set(finalized).size).toBe(2);
+    const unchanged = await push(false);
+    expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
+  });
+
+  test("a push after an unconfirmed first part publishes the rest of the file", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/dotenv`;
+    const lines = (count: number) =>
+      Array.from({ length: count }, (_, index) => `PART_${index}=${index}\n`);
+    const command = (...args: string[]) => [
+      ...args,
+      "--profile",
+      "relay",
+      "--environment",
+      ids.environment,
+      "--no-input",
+      "--json",
+    ];
+    const push = (offline: boolean) =>
+      run(
+        command(
+          "push",
+          "--from",
+          input,
+          ...lines(140).flatMap((_, index) => [
+            "--classify",
+            `PART_${index}=shared`,
+          ]),
+        ),
+        {
+          ...runtime,
+          gitTrackingProbe: gitOutside,
+          fetch: async (target, init) => {
+            const request = new Request(target as never, init);
+            const lost = new URL(request.url).pathname.endsWith("/finalize");
+            if (offline && lost) throw new TypeError("connection lost");
+            return runtime.fetch(request);
+          },
+        },
+      );
+    const pulled = await run(command("pull", "--output", input), {
+      ...runtime,
+      gitTrackingProbe: gitOutside,
+    });
+    expect(pulled.exitCode).toBe(0);
+    const kept = await Bun.file(input).text();
+    // The journal now holds the first 62 of the file's 140 additions.
+    await Bun.write(input, [kept, ...lines(62)].join(""));
+    expect(JSON.parse((await push(true)).stderr).code).toBe(
+      "publication_uncertain",
+    );
+    await Bun.write(input, [kept, ...lines(140)].join(""));
+    const pushed = await push(false);
+    expect(pushed.stderr).toBe("");
+    // 78 additions, each a definition and a Value.
+    expect(JSON.parse(pushed.stdout)).toMatchObject({
+      message: "Published",
+      lanes: 156,
+    });
+  }, 60_000);
+
   test("a same-value conflict under --no-input leaves the file and baseline untouched", async () => {
     const { runtime, firstWire, secondWire } = await seededRuntime([
       {
