@@ -341,7 +341,9 @@ fingerprint. `team trust <user-id>` confirms a Member seen for the first time, o
 whose identity changed, after you compare fingerprints. `--fingerprint <fingerprint>` passes the
 fingerprint you compared; the command confirms only when it matches, and with `--no-input` it is
 required: `--force` alone never confirms an identity. For a Member already confirmed, a passed
-fingerprint is still compared, so a script that pins one fails when it no longer matches. Until a changed identity is re-trusted, the
+fingerprint is still compared, so a script that pins one fails when it no longer matches. Both
+commands run while the only Project key this Device has comes from a Member it hasn't confirmed; every
+other command refuses that key and names them. Until a changed identity is re-trusted, the
 CLI does not accept that Member's Devices. Every protected command also verifies this account's own roster and
 publishes a new one when this Device holds the AMK and is not listed yet; a first roster lists only
 this Device. Each installation also pins the highest epoch and the key it accepted for each
@@ -385,7 +387,8 @@ or admin chooses **Share project keys** for the Member in the web app's Members 
 the Team. A login is matched case-insensitively against the login each Member last signed in
 with, as the membership list reports it; when none or several match, the service resolves the
 login to a GitHub user id instead. The match only picks the Member: keys go to that Member's User
-id and signed roster. The command reads the service's provisioning plan for that Membership, opens each
+id and signed roster. A Device joins its account's roster when `device setup` or `device recover`
+gives it the account key, so a new Member can be shared with before opening a Project. The command reads the service's provisioning plan for that Membership, opens each
 Project's current key, seals it only to Devices in the Member's signed Device roster, and posts
 the signed activation; `--no-input` requires `--force`. The question names the Member's account
 fingerprint, and sharing confirms it; with `--no-input`, a Member not confirmed yet also needs

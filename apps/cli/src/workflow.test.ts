@@ -7265,6 +7265,91 @@ describe("pull after Project epoch rotations", () => {
       });
     });
 
+    test("a new Member can confirm the teammate whose Project key they were sent", async () => {
+      const project = await rotatedProject();
+      // Shared by the teammate for this Device; no envelope of their own yet.
+      const grant = await createProjectEpochGrantBootstrap({
+        serverProfileId: profile.pin.serverProfileId,
+        teamId: ids.team,
+        projectId: ids.project,
+        projectEpoch: 3,
+        senderDeviceId: project.authorDeviceId,
+        recipientDeviceId: ids.device,
+        recipientX25519PublicKey: project.bootstrap.x25519PublicKey,
+        recipientEncryptionPublicKey:
+          project.bootstrap.keyMaterial.encryptionPublicKey!,
+        signingPrivateKey: project.author.privateKey,
+        plaintextKey: project.epochKeys.get(3)!,
+      });
+      const runtime = await setup({
+        bootstrap: project.bootstrap,
+        grantsReady: true,
+        epochGrant: Buffer.from(grant.canonicalBytes).toString("base64"),
+        signingTrustDevices: [
+          {
+            deviceId: project.authorDeviceId,
+            userId: project.authorUserId,
+            signingPublicKey: project.authorKeyHex,
+            deviceActiveFromMs: 0,
+            deviceActiveUntilMs: null,
+            memberSinceMs: 0,
+            memberUntilMs: null,
+          },
+        ],
+        revisions: project.revisions,
+      });
+      let accountRosters: Record<string, string> = {};
+      const as = async (...args: string[]) => {
+        const { result, postedRosters } = await pullWith(project, {
+          links: project.links,
+          listedEpochs: [],
+          runtime,
+          accountRosters,
+          ...(args.length > 0
+            ? { args: [...args, "--profile", "relay", "--no-input", "--json"] }
+            : {}),
+        });
+        for (const roster of postedRosters)
+          accountRosters = { [ids.user]: String(roster.object) };
+        return result;
+      };
+      const trust = (...flags: string[]) =>
+        as("team", "trust", project.authorUserId, ...flags);
+
+      const refused = await as();
+      expect(refused.exitCode).toBe(5);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("dotrelay team trust <user-id>");
+
+      const members = await as("team", "members", "--fingerprints");
+      expect(members.exitCode).toBe(0);
+      const author = (
+        JSON.parse(members.stdout) as {
+          members: {
+            userId: string;
+            confirmed: boolean;
+            fingerprint: string;
+          }[];
+        }
+      ).members.find((member) => member.userId === project.authorUserId);
+      expect(author?.confirmed).toBe(false);
+
+      // Nothing but a compared fingerprint confirms them.
+      expect((await trust("--force")).stderr).toContain(
+        "account_fingerprint_required",
+      );
+      expect((await trust("--fingerprint", "0".repeat(40))).stderr).toContain(
+        "account_fingerprint_mismatch",
+      );
+      expect((await as()).exitCode).toBe(5);
+
+      const trusted = await trust("--fingerprint", author?.fingerprint ?? "");
+      expect(trusted.exitCode).toBe(0);
+      const pulled = await as();
+      expect(pulled.exitCode).toBe(0);
+      expect(pulled.stdout).toContain("LOG_LEVEL='epoch-three'");
+    });
+
     test("a teammate's injected Device cannot sign Revisions the client accepts", async () => {
       const project = await rotatedProject();
       // The teammate's roster lists a different Device; the service claims
