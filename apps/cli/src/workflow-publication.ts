@@ -140,14 +140,6 @@ const liveVariablesByName = (
 };
 
 /**
- * Builds the Draft from a dotenv file. The file derives from the
- * Publication Baseline, so a name the baseline knew keeps the baseline's
- * Variable id even when the Environment has since deleted or replaced that
- * Variable; reconciliation then sees the teammate's deletion instead of a
- * brand-new addition. Only names the baseline never held take the id of the
- * Environment's live Variable, or a new id.
- */
-/**
  * The Variables whose Value another Device was the last to change. A baseline
  * says nothing about a name added after it, so this is what tells the file's
  * own later edit from an old line that would undo someone else's change.
@@ -187,6 +179,14 @@ export const variablesLastChangedElsewhere = (
   return elsewhere;
 };
 
+/**
+ * Builds the Draft from a dotenv file. The file derives from the
+ * Publication Baseline, so a name the baseline knew keeps the baseline's
+ * Variable id even when the Environment has since deleted or replaced that
+ * Variable; reconciliation then sees the teammate's deletion instead of a
+ * brand-new addition. Only names the baseline never held take the id of the
+ * Environment's live Variable, or a new id.
+ */
 export const variablesFromDotenv = (
   entries: readonly ClassifiedDotenvEntry[],
   existing: readonly DecodedVariable[],
