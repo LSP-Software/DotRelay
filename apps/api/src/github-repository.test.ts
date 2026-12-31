@@ -291,6 +291,33 @@ test("GitHub denial and absence answer identically and never retry", async () =>
   }
 });
 
+test("a 403 that carries GitHub's rate-limit signals is a rate limit, not a denial", async () => {
+  for (const headers of [
+    { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "130" },
+    { "x-ratelimit-remaining": "12", "Retry-After": "7" },
+  ]) {
+    let calls = 0;
+    const outcome = await resolveGitHubRepositoryIdentity(
+      delegatedAuth([{ providerId: "github", accessToken: "ghu_t" }]),
+      "auth-user",
+      { owner: "LSP-Software", name: "DotRelay" },
+      {
+        fetch: (async (_input: string | URL | Request) => {
+          calls += 1;
+          return new Response("rate limited", { status: 403, headers });
+        }) as typeof fetch,
+        sleep: async () => undefined,
+        now: () => 40_000,
+      },
+    );
+    expect(outcome).toEqual({
+      code: "github_rate_limited",
+      retryAfterSeconds: "Retry-After" in headers ? 7 : 90,
+    });
+    expect(calls).toBe(3);
+  }
+});
+
 test("a rejected credential is a definitive denial, not an outage", async () => {
   let calls = 0;
   const fetchImpl = (async (_input: string | URL | Request) => {
