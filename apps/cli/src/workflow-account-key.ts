@@ -366,7 +366,15 @@ export const createRecoveryCodeBackup = async (
     "rotate",
   );
   await writePendingRecoveryCode(options, authorized.deviceId, next);
-  await publishRotatedCode(authorized.admin, next);
+  if ((await publishRotatedCode(authorized.admin, next)) === "replaced") {
+    await clearPresentedRecoveryCode(options, authorized.deviceId);
+    throw new CliError(
+      "conflict",
+      "Another device made a newer recovery code while this one was being saved, so this one won't work. Run dotrelay device backup again to get a new code.",
+      {},
+      "recovery_code_replaced",
+    );
+  }
   markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
   return {
     recoveryCode: next.recoveryCode,
@@ -856,6 +864,12 @@ export const setupDeviceAccountKey = async (
   return result;
 };
 
+const newerRecoveryCodeExists = (deviceId: string) => ({
+  deviceId,
+  message:
+    "This device holds your account key, and your account has a newer recovery code. Nothing to set up. If you didn't save that code, run dotrelay device backup to make a new one.",
+});
+
 const establishAccountKey = async (
   options: WorkflowOptions,
 ): Promise<
@@ -888,11 +902,7 @@ const establishAccountKey = async (
           "replaced"
         ) {
           await clearPresentedRecoveryCode(options, authorized.deviceId);
-          return {
-            deviceId: authorized.deviceId,
-            message:
-              "This device holds your account key, and your account has a newer recovery code. Nothing to set up. If you didn't save that code, run dotrelay device backup to make a new one.",
-          };
+          return newerRecoveryCodeExists(authorized.deviceId);
         }
       } catch (error) {
         if (error instanceof CliError && error.code === "state_conflict") {
@@ -957,7 +967,10 @@ const establishAccountKey = async (
   );
   await writePendingRecoveryCode(options, authorized.deviceId, next);
   try {
-    await publishRecoveryWrapper(authorized.admin, next);
+    if ((await publishRecoveryWrapper(authorized.admin, next)) === "replaced") {
+      await clearPresentedRecoveryCode(options, authorized.deviceId);
+      return newerRecoveryCodeExists(authorized.deviceId);
+    }
   } catch (error) {
     if (error instanceof CliError && error.code === "state_conflict") {
       await storage.clearAccountKey(scope);

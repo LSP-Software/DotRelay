@@ -5264,6 +5264,7 @@ describe("protected CLI workflows", () => {
     let loseReply = false;
     let dropAfterReply = false;
     let commitLate = false;
+    let rotateDuringPost = false;
     const seen = new Set<string>();
     const admin: StrictJsonClient = {
       get: async (path, fields) => {
@@ -5283,6 +5284,11 @@ describe("protected CLI workflows", () => {
         const idempotent = seen.has(String(body.operationId));
         seen.add(String(body.operationId));
         if (!idempotent) active = String(body.wrapperId);
+        if (rotateDuringPost) {
+          rotateDuringPost = false;
+          active = "rotated-elsewhere";
+          return { wrapperId: body.wrapperId, idempotent: true };
+        }
         if (loseReply) {
           loseReply = false;
           if (dropAfterReply) reachable = false;
@@ -5324,6 +5330,11 @@ describe("protected CLI workflows", () => {
       },
       rotateElsewhere: () => {
         active = "rotated-elsewhere";
+      },
+      // The next post reaches the server twice, and another device makes a
+      // newer code before the repeat is answered.
+      rotateDuringPost: () => {
+        rotateDuringPost = true;
       },
     };
   };
@@ -5378,6 +5389,51 @@ describe("protected CLI workflows", () => {
     const { exitCode, report } = await service.backup();
     expect(exitCode).toBe(0);
     expect(report.wrapperId).toBe(service.active());
+  });
+
+  test("device backup stops when another device replaces the code as it is saved", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.rotateDuringPost();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(4);
+    expect(report.recoveryCode).toBeUndefined();
+    expect(report.code).toBe("recovery_code_replaced");
+    const again = await service.backup();
+    expect(again.exitCode).toBe(0);
+    expect(again.report.wrapperId).toBe(service.active());
+  });
+
+  test("device setup never shows a code another device replaced as it was saved", async () => {
+    const runtime = await setup();
+    const service = accountKeyService(runtime.admin);
+    const result = await run(
+      ["device", "setup", "--profile", "relay", "--no-input", "--json"],
+      {
+        ...runtime,
+        admin: {
+          ...service.admin,
+          post: async (path, body, fields, options) => {
+            const answer = await service.admin.post(
+              path,
+              body,
+              fields,
+              options,
+            );
+            return path === "/api/v1/account-keys/wrappers"
+              ? { ...answer, idempotent: true }
+              : answer;
+          },
+        },
+        fetch: async () => Response.json({}),
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout) as Record<string, unknown>;
+    expect(report.recoveryCode).toBeUndefined();
+    expect(String(report.message)).toContain("newer recovery code");
   });
 
   test("device setup does not publish when the local key cannot be saved", async () => {
