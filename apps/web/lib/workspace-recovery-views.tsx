@@ -1015,7 +1015,7 @@ export const RecoveryCodeDialog = ({
           </div>
           {error ? (
             <Alert role="alert">
-              <AlertTitle>The code is not active yet</AlertTitle>
+              <AlertTitle>This isn't finished yet</AlertTitle>
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           ) : null}

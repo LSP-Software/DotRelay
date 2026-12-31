@@ -511,6 +511,9 @@ export type RecoveryCeremony = {
   readonly envelopeProjectId: string | null;
   readonly envelopeProjectEpoch: number | null;
   wrapperCommitted: boolean;
+  // The publish was sent and nobody has confirmed whether the server kept
+  // it, so this code may already be the account's only working one.
+  wrapperUnconfirmed?: boolean;
   envelopeCommitted: boolean;
 };
 
@@ -733,6 +736,37 @@ export const rotateRecoveryCode = (
   })();
 };
 
+// Publish the ceremony's wrapper. A failed request doesn't prove the server
+// did nothing: the reply may have been lost after the code became active and
+// the previous one was retired, so the server is asked before anything is
+// claimed about either code.
+const publishCeremonyWrapper = async (
+  actor: AccountKeyActor,
+  ceremony: RecoveryCeremony,
+  identityGeneration: string,
+): Promise<void> => {
+  ceremony.wrapperUnconfirmed = true;
+  try {
+    await publishAccountKeyWrapper(
+      actor,
+      ceremony.wrapperOperationId,
+      ceremony.wrapper,
+      identityGeneration,
+      ceremony.purpose === "setup" ? "establish" : "rotate",
+    );
+  } catch (error) {
+    const listed = await fetchAccountKeyWrappers(actor).catch(() => null);
+    if (listed === null) throw error;
+    const ownWrapperId = bytesToHex(ceremony.wrapper.wrapperId);
+    if (!listed.some((entry) => entry.wrapperId === ownWrapperId)) {
+      ceremony.wrapperUnconfirmed = false;
+      throw error;
+    }
+  }
+  ceremony.wrapperUnconfirmed = false;
+  ceremony.wrapperCommitted = true;
+};
+
 // Publish the ceremony the user just confirmed. A failed or lost response
 // leaves the ceremony in place, so the next confirmation retries the same
 // wrapper and the same project-key envelope.
@@ -778,16 +812,12 @@ export const commitPresentedRecoveryCode = (
         return;
       }
       const bundle = await loadRecoveryBundle(inputs);
-      if (!ceremony.wrapperCommitted) {
-        await publishAccountKeyWrapper(
+      if (!ceremony.wrapperCommitted)
+        await publishCeremonyWrapper(
           actor,
-          ceremony.wrapperOperationId,
-          ceremony.wrapper,
+          ceremony,
           String(bundle.userIdentityGeneration),
-          ceremony.purpose === "setup" ? "establish" : "rotate",
         );
-        ceremony.wrapperCommitted = true;
-      }
       if (
         ceremony.envelope &&
         ceremony.envelopeOperationId &&
@@ -833,6 +863,15 @@ export const commitPresentedRecoveryCode = (
         return;
       }
       const published = ceremony.wrapperCommitted;
+      if (ceremony.wrapperUnconfirmed) {
+        feedback.setError(
+          ceremony.purpose === "rotation"
+            ? "We couldn't confirm whether the server switched to this code. Keep both this code and your previous one, then confirm again."
+            : "We couldn't confirm whether the server activated this code. Keep it, then confirm again.",
+        );
+        presentCeremony(holder, feedback);
+        return;
+      }
       feedback.setError(
         published
           ? "The recovery code is active, but the project key was not stored. Confirm the saved code again to retry that same key."
@@ -857,6 +896,13 @@ export const discardPresentedRecoveryCode = (
   holder: RecoveryCeremonyHolder,
   feedback: AccountRecoveryFeedback,
 ): void => {
+  if (holder.current?.wrapperUnconfirmed) {
+    feedback.setError(
+      "This code may already be the only one that works. Keep it, then confirm again to find out.",
+    );
+    presentCeremony(holder, feedback);
+    return;
+  }
   if (holder.current?.wrapperCommitted) {
     feedback.setError(
       "The recovery code is already active. Confirm again to finish storing the project key.",
