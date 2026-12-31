@@ -225,4 +225,19 @@ describe.concurrent("enrolling this machine", () => {
     expect(server.posts).not.toContain("/api/v1/devices/enrollments");
     expect(await machine.recordedDevice()).toBe(String(login.value.deviceId));
   });
+
+  test("signing back in to the first account finds its Device again", async () => {
+    const server = createServer();
+    await using machine = await createMachine(server);
+    const first = await machine.run("login");
+    server.signInAs(grace);
+    const second = await machine.run("login");
+    expect(second.value.deviceId).not.toBe(first.value.deviceId);
+
+    server.signInAs(ada);
+    const back = await machine.run("login");
+    expect(back.exitCode).toBe(0);
+    expect(back.value.deviceId).toBe(first.value.deviceId);
+    expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
+  });
 });

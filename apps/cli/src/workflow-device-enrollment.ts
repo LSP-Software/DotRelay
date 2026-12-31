@@ -1,4 +1,4 @@
-import { readFile, unlink } from "node:fs/promises";
+import { readdir, readFile, unlink } from "node:fs/promises";
 import {
   createDeviceBootstrap,
   createDeviceEnrollmentApproval,
@@ -235,6 +235,26 @@ const readEnrollmentArtifact = async (
   });
 };
 
+// Device records this installation keeps besides the recorded Device. Each
+// sign-in to another account records its own Device here.
+const otherLocalDeviceIds = async (
+  options: WorkflowOptions,
+  recorded: string | null,
+): Promise<readonly string[]> => {
+  const names = await readdir(options.stateDirectory).catch((): string[] => []);
+  const prefix = `device-${options.profile.pin.serverProfileId}-`;
+  return names.flatMap((name) => {
+    if (!name.startsWith(prefix)) return [];
+    const hex = /^([0-9a-f]{32})\.json$/.exec(name.slice(prefix.length))?.[1];
+    if (!hex) return [];
+    const id = hex.replace(
+      /^(.{8})(.{4})(.{4})(.{4})(.{12})$/,
+      "$1-$2-$3-$4-$5",
+    );
+    return id === recorded?.toLowerCase() ? [] : [id];
+  });
+};
+
 // Whether this installation holds the keys of a Device that is active for
 // the signed-in account.
 const isUsableLocalDevice = async (
@@ -312,6 +332,26 @@ export const enrollFirstDevice = async (
   // belongs to another account falls through to a replacement.
   if (localDeviceId && (await isUsableLocalDevice(options, localDeviceId)))
     return existingDevice(localDeviceId);
+  // Signing in to another account replaced the recorded Device, but this
+  // account's Device and its Account Master Key are still here.
+  if (!options.deviceId)
+    for (const candidate of await otherLocalDeviceIds(options, localDeviceId))
+      if (
+        await isUsableLocalDevice(options, candidate).catch(
+          (error: unknown) => {
+            if (
+              error instanceof CliError &&
+              (error.code === "device_bundle_missing" ||
+                error.code === "device_bundle_invalid")
+            )
+              return false;
+            throw error;
+          },
+        )
+      ) {
+        await writeDeviceId(metadataPath, options.profile.pin, candidate);
+        return existingDevice(candidate);
+      }
   const admin =
     options.admin ??
     createStrictJsonClient(options.profile.pin, options.credentials, {
