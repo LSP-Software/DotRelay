@@ -34,8 +34,8 @@ irm https://raw.githubusercontent.com/LSP-Software/DotRelay/main/scripts/install
 
 With no stable release yet, the scripts install the newest prerelease (alphas are versions of the
 hosted service). When the install
-directory is not on `PATH`, the script prints the line to add. Re-running a script replaces the
-installed binary. The scripts are served from `main`, not from a release, so a fix to them applies
+directory is not on `PATH`, the script prints the line to add. `install.sh` also warns when another
+`dotrelay` comes first on `PATH`. Re-running a script replaces the installed binary. The scripts are served from `main`, not from a release, so a fix to them applies
 to every version they install.
 
 `npm install -g @dotrelay/cli` installs the same binary. The selector package is small; npm also

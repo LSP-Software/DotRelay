@@ -218,6 +218,35 @@ describe.skipIf(process.platform === "win32")("install.sh", () => {
     expect(await installed(installDir)).toBe("2.0.0-alpha.1");
   });
 
+  test("warns when another dotrelay earlier on PATH runs instead", async () => {
+    const home = await mkdtemp(join(work, "shadowed-"));
+    const installDir = join(home, "bin");
+    const older = join(home, "older");
+    await mkdir(older);
+    await writeFile(join(older, "dotrelay"), "#!/bin/sh\necho 0.9.0\n", {
+      mode: 0o755,
+    });
+    const env = {
+      DOTRELAY_VERSION: "v1.2.3",
+      DOTRELAY_INSTALL_DIR: installDir,
+    };
+    const rest = process.env.PATH ?? "";
+    const shadowed = await install("sh", {
+      ...env,
+      PATH: `${older}:${installDir}:${rest}`,
+    });
+    expect(shadowed.exitCode).toBe(0);
+    expect(shadowed.stdout).toContain(
+      `${join(older, "dotrelay")} comes first on your PATH`,
+    );
+    const first = await install("sh", {
+      ...env,
+      PATH: `${installDir}:${older}:${rest}`,
+    });
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout).not.toContain("comes first on your PATH");
+  });
+
   test("replaces an existing install", async () => {
     const first = await install("sh", { DOTRELAY_VERSION: "v1.2.3" });
     expect(first.exitCode).toBe(0);

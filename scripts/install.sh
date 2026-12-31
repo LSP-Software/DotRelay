@@ -90,7 +90,14 @@ main() {
   say "installed dotrelay ${version} to ${install_dir}/dotrelay"
 
   case ":${PATH:-}:" in
-    *":${install_dir}:"*) ;;
+    *":${install_dir}:"*)
+      active="$(command -v dotrelay || true)"
+      if [ -n "$active" ] && ! [ "$active" -ef "$install_dir/dotrelay" ]; then
+        say ""
+        say "${active} comes first on your PATH, so \`dotrelay\` still runs that copy."
+        say "Remove it, or put ${install_dir} earlier on your PATH."
+      fi
+      ;;
     *)
       say ""
       say "${install_dir} is not on your PATH. Add it to your shell profile"
