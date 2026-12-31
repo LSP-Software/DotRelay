@@ -39,20 +39,16 @@ export const writeStoredBrowserDeviceId = (
 };
 
 /**
- * Puts back the Device id that was stored before `deviceId`, unless another
- * tab has stored a different one since.
+ * Forgets `deviceId`, unless another tab has stored a different one since.
  */
-export const restoreStoredBrowserDeviceId = (
+export const removeStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
   deviceId: string,
-  previous: string | null,
 ): void => {
   if (readStoredBrowserDeviceId(origin, serverProfileId) !== deviceId) return;
-  const key = browserDeviceIdKey(origin, serverProfileId);
   try {
-    if (previous === null) window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, previous);
+    window.localStorage.removeItem(browserDeviceIdKey(origin, serverProfileId));
   } catch {
     // The id of a Device that was never created is as good as none.
   }
