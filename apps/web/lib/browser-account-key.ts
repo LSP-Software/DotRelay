@@ -7,12 +7,19 @@ import {
 } from "@dotrelay/client";
 import type { WorkspaceBoundary } from "./workspace-boundary";
 
+/** Every sealed key copy of one account starts with this and ends in its Device id. */
+export const browserAccountKeyPrefix = (
+  origin: string,
+  serverProfileId: string | null | undefined,
+  userId: string | null | undefined,
+): string => `dotrelay.account-key:v1:${origin}:${serverProfileId}:${userId}:`;
+
 // The browser's existing, durable Device key protects a local copy of the
 // Account Master Key. The service never receives this copy. Binding the
 // ciphertext to the account, server, Device, and active recovery wrapper
 // prevents an old browser profile from silently opening a different account.
 const cacheKey = (boundary: WorkspaceBoundary): string =>
-  `dotrelay.account-key:v1:${boundary.profile.origin}:${boundary.profile.serverProfileId}:${boundary.session.userId}:${boundary.device.id}`;
+  `${browserAccountKeyPrefix(boundary.profile.origin, boundary.profile.serverProfileId, boundary.session.userId)}${boundary.device.id}`;
 
 const associatedData = (boundary: WorkspaceBoundary, wrapperId: string) =>
   new TextEncoder().encode(`${cacheKey(boundary)}:${wrapperId}`);

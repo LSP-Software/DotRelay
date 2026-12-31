@@ -18,6 +18,7 @@ export type DeviceRecordStore = Readonly<{
   write(record: EncryptedDeviceRecord): Promise<void>;
   remove(scope: DeviceStorageScope): Promise<void>;
   wipe?(pin: ServerProfilePin): Promise<void>;
+  list?(pin: ServerProfilePin): Promise<readonly EncryptedDeviceRecord[]>;
 }>;
 
 export type CredentialStore = Readonly<{

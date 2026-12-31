@@ -227,7 +227,8 @@ The **Account** view offers **Export my data**, which downloads the account data
 `/api/v1/account/export` and says that Values come from `dotrelay pull` or `dotrelay export`, and
 **Delete account**. Its dialog lists the Teams the account would leave or delete, refuses while
 the User is a Team's last active owner, and enables deletion only after `delete my account` is
-typed. After deletion the browser forgets its Device id and goes to sign-in. A deleted User's
+typed. After deletion the browser forgets that account's Devices and keys, leaves any other
+account in it working, and goes to sign-in. A deleted User's
 Members row and Revisions read "Deleted user".
 
 Project and Environment archive/restore actions require confirmation. The Environment confirmation
