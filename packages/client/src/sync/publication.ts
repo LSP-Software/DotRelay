@@ -1,9 +1,11 @@
 import {
   bytesToUuid,
+  CBOR_LIMITS,
   type CborValue,
   canonicalEncode,
   checkRevisionAuthoredAt,
   chooseRevisionAuthoredAtMs,
+  createProblem,
   decodeCiphertextEnvelope,
   encodeProtocolObject,
   type FinalizePublicationRequest,
@@ -31,6 +33,7 @@ import {
   verifySignedProtocolObject,
 } from "../trust/verify";
 import { validateRevisionManifest } from "./manifest";
+import { ProtocolTransportError } from "./transport-error";
 
 export type PublicationReview = Readonly<{
   readonly accepted: boolean;
@@ -96,6 +99,12 @@ export type PublicationVariable = Readonly<{
   readonly required: boolean;
   readonly tombstone?: boolean;
   readonly hasDraftChange: boolean;
+  /**
+   * The live name this edit replaces, when it renames the Variable. It is
+   * never published; it keeps two live Variables from sharing a name when a
+   * publication is split.
+   */
+  readonly previousName?: string;
 }>;
 
 export type PublicationMutationKind =
@@ -501,6 +510,62 @@ export const validatePublicationVariables = (
   return null;
 };
 
+// Every operation also stages a Manifest descriptor, the Revision and the
+// command.
+const REVISION_OVERHEAD_OBJECTS = 3;
+
+const writesValue = (variable: PublicationVariable): boolean =>
+  !variable.tombstone && variable.value !== null;
+
+/** The lanes one changed Variable stages: its definition, and any Value. */
+export const stagedLaneCount = (variable: PublicationVariable): number =>
+  writesValue(variable) ? 2 : 1;
+
+/** Everything a Revision of these changes counts against the staging quota. */
+export const stagedObjectCount = (
+  changed: readonly PublicationVariable[],
+): number =>
+  changed.reduce(
+    (total, variable) => total + stagedLaneCount(variable),
+    REVISION_OVERHEAD_OBJECTS,
+  );
+
+/** How many added or edited Variables one Revision can carry. */
+export const MAX_REVISION_VARIABLES = Math.floor(
+  (CBOR_LIMITS.maxStagingObjects - REVISION_OVERHEAD_OBJECTS) / 2,
+);
+
+/** The changes do not fit one Revision. Nothing was sent to the service. */
+export class PublicationTooLargeError extends ProtocolTransportError {
+  constructor(message: string) {
+    super(createProblem("payload_too_large"));
+    this.name = "PublicationTooLargeError";
+    this.message = message;
+  }
+}
+
+const KEEP_PUBLISHED =
+  "Nothing was published. Publish some of the changes first, then the rest. Keep the variables you already published in your file, because removing one deletes it.";
+
+const requireRevisionSize = (
+  changedCount: number,
+  objects: readonly StagedPublicationObject[],
+  commandBytes: Uint8Array,
+): void => {
+  if (objects.length + 1 > CBOR_LIMITS.maxStagingObjects)
+    throw new PublicationTooLargeError(
+      `This changes ${changedCount} variables, and one revision can add or edit at most ${MAX_REVISION_VARIABLES}. ${KEEP_PUBLISHED}`,
+    );
+  const bytes = objects.reduce(
+    (total, object) => total + object.bytes.length,
+    commandBytes.length,
+  );
+  if (bytes > CBOR_LIMITS.maxStagingBytes)
+    throw new PublicationTooLargeError(
+      `These changes are ${Math.ceil(bytes / 2 ** 20)} MiB once encrypted, and one revision can hold at most ${CBOR_LIMITS.maxStagingBytes / 2 ** 20} MiB. ${KEEP_PUBLISHED}`,
+    );
+};
+
 const makeLane = async (
   input: Readonly<{
     readonly context: PublicationContext;
@@ -691,7 +756,7 @@ export const createPublicationArtifacts = async (
         definition.fill(0);
       }
     }
-    if (!variable.tombstone && variable.value !== null) {
+    if (writesValue(variable)) {
       const value = new TextEncoder().encode(variable.value ?? "");
       try {
         const valueLane = await makeLane({
@@ -799,6 +864,7 @@ export const createPublicationArtifacts = async (
   );
   stagedObjects.push({ objectId: revision.id, bytes: revision.bytes });
   const command = revision;
+  requireRevisionSize(changed.length, stagedObjects, command.bytes);
   const request: FinalizePublicationRequest = {
     environmentId: context.environmentId,
     expectedHeadId: context.expectedHeadId,

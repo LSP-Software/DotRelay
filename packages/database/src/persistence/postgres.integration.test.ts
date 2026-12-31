@@ -28,6 +28,7 @@ import {
   AccountLifecycleRepository,
   AdministrationDisclosureRepository,
   AdministrationRepository,
+  COMMAND_STAGE_OBJECT_ID,
   createDatabaseClient,
   DeviceRepository,
   EnvironmentRepository,
@@ -796,6 +797,51 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         where: { actorDevice: { userId: user.id } },
       }),
     ).toBe(2);
+  });
+
+  test("a finished operation's command stops counting, its unused objects do not", async () => {
+    const { device, user } = await createAuthorizedDeviceFixture();
+    const operations = new OperationRepository();
+    const staging = new StagedObjectRepository();
+    const begin = async (label: string) => {
+      const operation = {
+        ...(await createOperationInput(user.id, label)),
+        actorDeviceId: device.id,
+      };
+      await operations.begin(database, operation);
+      return operation.id;
+    };
+    const put = async (operationId: string, objectId: string) => {
+      const canonicalBytes = new Uint8Array([0xa0]);
+      const createdAt = new Date();
+      return staging.put(database, {
+        operationId,
+        objectId,
+        actorDeviceId: device.id,
+        canonicalBytes,
+        digest: await sha384Digest(canonicalBytes),
+        createdAt,
+        expiresAt: new Date(createdAt.getTime() + 60_000),
+        limits: { stagingObjects: 2, stagingBytes: 2 },
+      });
+    };
+    const finished = await begin("quota-finished");
+    await put(finished, COMMAND_STAGE_OBJECT_ID);
+    await put(finished, crypto.randomUUID());
+    // An unfinished operation's command still counts.
+    const next = await begin("quota-next");
+    await expect(put(next, COMMAND_STAGE_OBJECT_ID)).rejects.toBeInstanceOf(
+      StagingQuotaExceededError,
+    );
+    await database.operation.update({
+      where: { id: finished },
+      data: { status: "COMMITTED", committedAt: new Date() },
+    });
+    await put(next, COMMAND_STAGE_OBJECT_ID);
+    // The object the finished operation never used holds the other place.
+    await expect(put(next, crypto.randomUUID())).rejects.toBeInstanceOf(
+      StagingQuotaExceededError,
+    );
   });
 
   test("records operation cancellation as an unsampled Audit Fact", async () => {

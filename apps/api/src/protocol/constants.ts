@@ -1,2 +1,1 @@
-export const COMMAND_STAGE_OBJECT_ID =
-  "00000000-0000-4000-8000-0000000000c0" as const;
+export { COMMAND_STAGE_OBJECT_ID } from "@dotrelay/database";
