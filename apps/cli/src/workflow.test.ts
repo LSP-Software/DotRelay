@@ -7873,6 +7873,77 @@ describe("publication baseline reconciliation", () => {
     expect(pushed.stderr).not.toContain("deletion_requires_approval");
   });
 
+  test("a same-value conflict under --no-input leaves the file and baseline untouched", async () => {
+    const { runtime, firstWire, secondWire } = await seededRuntime([
+      {
+        id: apiToken,
+        name: "API_TOKEN",
+        value: "three",
+        hasDraftChange: true,
+      },
+    ]);
+    const output = `${runtime.stateDirectory}/dotenv`;
+    const pulled = await run(
+      [
+        "pull",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--output",
+        output,
+        "--no-input",
+        "--json",
+      ],
+      { ...runtime, gitTrackingProbe: gitOutside },
+    );
+    expect(pulled.exitCode).toBe(0);
+    await Bun.write(output, 'API_TOKEN="two"\n');
+    const baselineBefore = await Bun.file(
+      `${runtime.stateDirectory}/baselines.json`,
+    ).text();
+    const pushed = await run(
+      [
+        "push",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--from",
+        output,
+        "--no-input",
+        "--json",
+      ],
+      {
+        ...runtime,
+        gitTrackingProbe: gitOutside,
+        fetch: scriptSyncPage(runtime, {
+          environmentId: ids.environment,
+          trustedRevisionId: ids.environment,
+          trustedRevisionHash: new Uint8Array(48),
+          currentHeadId: secondWire.id,
+          currentHeadHash: secondWire.digest,
+          projectEpoch: 1n,
+          revisions: [firstWire, secondWire],
+          nextCursor: null,
+        }),
+      },
+    );
+    expect(pushed.exitCode).toBe(4);
+    expect(JSON.parse(pushed.stderr)).toMatchObject({
+      ok: false,
+      category: "conflict",
+      code: "variable_conflict",
+      variableNames: "API_TOKEN",
+    });
+    expect(await Bun.file(output).text()).toBe('API_TOKEN="two"\n');
+    expect(
+      await Bun.file(`${runtime.stateDirectory}/baselines.json`).text(),
+    ).toBe(baselineBefore);
+    expect(pushed.stderr).not.toContain("two");
+    expect(pushed.stderr).not.toContain("three");
+  });
+
   // A first push records an empty Environment as the file's baseline, so the
   // names it added are in no baseline when the file is pushed again.
   const afterFirstPush = async (source: string, teammate: boolean) => {
@@ -8014,77 +8085,6 @@ describe("publication baseline reconciliation", () => {
     expect(new Set(finalized).size).toBe(2);
     const unchanged = await push(false);
     expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
-  });
-
-  test("a same-value conflict under --no-input leaves the file and baseline untouched", async () => {
-    const { runtime, firstWire, secondWire } = await seededRuntime([
-      {
-        id: apiToken,
-        name: "API_TOKEN",
-        value: "three",
-        hasDraftChange: true,
-      },
-    ]);
-    const output = `${runtime.stateDirectory}/dotenv`;
-    const pulled = await run(
-      [
-        "pull",
-        "--profile",
-        "relay",
-        "--environment",
-        ids.environment,
-        "--output",
-        output,
-        "--no-input",
-        "--json",
-      ],
-      { ...runtime, gitTrackingProbe: gitOutside },
-    );
-    expect(pulled.exitCode).toBe(0);
-    await Bun.write(output, 'API_TOKEN="two"\n');
-    const baselineBefore = await Bun.file(
-      `${runtime.stateDirectory}/baselines.json`,
-    ).text();
-    const pushed = await run(
-      [
-        "push",
-        "--profile",
-        "relay",
-        "--environment",
-        ids.environment,
-        "--from",
-        output,
-        "--no-input",
-        "--json",
-      ],
-      {
-        ...runtime,
-        gitTrackingProbe: gitOutside,
-        fetch: scriptSyncPage(runtime, {
-          environmentId: ids.environment,
-          trustedRevisionId: ids.environment,
-          trustedRevisionHash: new Uint8Array(48),
-          currentHeadId: secondWire.id,
-          currentHeadHash: secondWire.digest,
-          projectEpoch: 1n,
-          revisions: [firstWire, secondWire],
-          nextCursor: null,
-        }),
-      },
-    );
-    expect(pushed.exitCode).toBe(4);
-    expect(JSON.parse(pushed.stderr)).toMatchObject({
-      ok: false,
-      category: "conflict",
-      code: "variable_conflict",
-      variableNames: "API_TOKEN",
-    });
-    expect(await Bun.file(output).text()).toBe('API_TOKEN="two"\n');
-    expect(
-      await Bun.file(`${runtime.stateDirectory}/baselines.json`).text(),
-    ).toBe(baselineBefore);
-    expect(pushed.stderr).not.toContain("two");
-    expect(pushed.stderr).not.toContain("three");
   });
 
   // A later Revision the sync never serves; only the first one is live.
