@@ -35,9 +35,10 @@ export type BrowserDeviceStorage = Readonly<{
   /** Removes a Device's bundle together with its account trust pins. */
   remove(scope: DeviceStorageScope): Promise<void>;
   /**
-   * Removes every Device of `userId` and returns their ids, including one
-   * nothing else remembers, such as a refused recovery's. A record whose
-   * owner can't be read is kept: it may be another account's.
+   * Removes every Device of `userId` and returns the ids it found, including
+   * one nothing else remembers, such as a refused recovery's. A failed
+   * removal doesn't stop the others, and its id is still returned. A record
+   * whose owner can't be read is kept: it may be another account's.
    */
   removeAccount(userId: Uint8Array): Promise<readonly Uint8Array[]>;
   wipe(): Promise<void>;
@@ -359,11 +360,14 @@ export const createBrowserDeviceStorage = (
   };
 
   const removeDevice = async (scope: DeviceStorageScope): Promise<void> => {
-    await recordStore.remove(scope);
-    await recordStore.remove({
-      pin: scope.pin,
-      deviceId: await accountTrustPinsSlot(scope.deviceId, runtime),
-    });
+    try {
+      await recordStore.remove(scope);
+    } finally {
+      await recordStore.remove({
+        pin: scope.pin,
+        deviceId: await accountTrustPinsSlot(scope.deviceId, runtime),
+      });
+    }
   };
 
   return Object.freeze({
@@ -436,13 +440,13 @@ export const createBrowserDeviceStorage = (
     },
     remove: removeDevice,
     removeAccount: async (userId) => {
-      const removed: Uint8Array[] = [];
+      const found: Uint8Array[] = [];
       for (const record of (await recordStore.list?.(pin)) ?? []) {
         if (!(await isOwnedBy(record, userId))) continue;
-        await removeDevice(record.scope);
-        removed.push(record.scope.deviceId);
+        found.push(record.scope.deviceId);
+        await removeDevice(record.scope).catch(() => {});
       }
-      return removed;
+      return found;
     },
     saveAccountTrustPins: async (deviceId, text) => {
       const slot = await accountTrustPinsSlot(deviceId, runtime);

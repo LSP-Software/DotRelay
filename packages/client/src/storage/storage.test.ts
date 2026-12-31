@@ -123,6 +123,48 @@ describe("browser device storage", () => {
   });
 });
 
+describe("removing an account's Devices", () => {
+  test("a failed removal doesn't stop the others, and its id is returned", async () => {
+    resetMemoryDeviceRecordStore();
+    const records = createMemoryDeviceRecordStore();
+    let failed: string | undefined;
+    const storage = createBrowserDeviceStorage(pin, {
+      recordStore: {
+        ...records,
+        remove: async (scope) => {
+          failed ??= scope.deviceId.join();
+          if (scope.deviceId.join() === failed) throw new Error("no room");
+          await records.remove(scope);
+        },
+      },
+    });
+    const addDevice = async (userId: Uint8Array) => {
+      const deviceId = crypto.getRandomValues(new Uint8Array(16));
+      await storage.save(
+        await createDevicePrivateBundle({
+          pin,
+          userId,
+          deviceId,
+          userIdentityGeneration: 1,
+        }),
+      );
+      await storage.saveAccountTrustPins(deviceId, "pins");
+      return deviceId;
+    };
+    const userId = crypto.getRandomValues(new Uint8Array(16));
+    const first = await addDevice(userId);
+    const second = await addDevice(userId);
+    const other = await addDevice(crypto.getRandomValues(new Uint8Array(16)));
+
+    expect(await storage.removeAccount(userId)).toEqual([first, second]);
+    await storage.load({ pin, deviceId: first });
+    expect(await storage.loadAccountTrustPins(first)).toBeNull();
+    await expect(storage.load({ pin, deviceId: second })).rejects.toThrow();
+    await storage.load({ pin, deviceId: other });
+    expect(await storage.loadAccountTrustPins(other)).toBe("pins");
+  });
+});
+
 describe("cli device storage", () => {
   test("stores wrapping secrets outside the encrypted bundle record", async () => {
     resetMemoryDeviceRecordStore();

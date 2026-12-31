@@ -237,7 +237,7 @@ export const forgetDeletedAccount = async ({
     for (const id of await storage.removeAccount(uuidToBytes(userId)))
       own.add(bytesToUuid(id));
   } catch {
-    // Device storage is unavailable, or a removal failed.
+    // Device storage is unavailable.
   }
   for (const id of own)
     try {
