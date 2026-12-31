@@ -3288,6 +3288,63 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     return { ...member, membership };
   };
 
+  test("accepting an invitation cannot deadlock with revoking it", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { device, teamId, user } = await createProjectFixture("accept-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const invited = await createUserAndDevice(profile.serverProfileId);
+    const memberships = new MembershipAdministrationRepository();
+    const invitation = await memberships.invite(database, {
+      teamId,
+      providerSubject: invited.user.githubSubject,
+      operation: {
+        ...(await createOperationInput(user.id, "accept-race-invite")),
+        actorDeviceId: device.id,
+      },
+    });
+    if (!("invitation" in invitation)) throw new Error("invitation missing");
+    const invitationId = invitation.invitation.id;
+    // Revoking an invitation, and deleting the Team, lock the Team first and
+    // the invitation second. Hold the Team while an acceptance queues.
+    const revoking = new Client({ connectionString: testDatabaseUrl.href });
+    await revoking.connect();
+    try {
+      await revoking.query("BEGIN");
+      await revoking.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const accepting = memberships.accept(database, {
+        invitationId,
+        userId: invited.user.id,
+        operation: await createOperationInput(
+          invited.user.id,
+          "accept-race-accept",
+        ),
+      });
+      accepting.catch(() => undefined);
+      const isQueued = async () =>
+        (
+          await revoking.query(
+            "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+          )
+        ).rowCount === 1;
+      while (!(await isQueued())) await Bun.sleep(10);
+      await revoking.query(
+        "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
+        [invitationId],
+      );
+      await revoking.query("COMMIT");
+      expect(await accepting).toMatchObject({
+        membership: { lifecycle: "PENDING_KEY_GRANT" },
+      });
+    } finally {
+      await revoking.end();
+    }
+  });
+
   test("lets a Member leave like a removal and keeps the last owner", async () => {
     const { device, projectId, teamId, user } =
       await createProjectFixture("leave-team");
