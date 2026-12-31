@@ -3336,15 +3336,34 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     return { ...member, membership };
   };
 
-  // Resolves once another session waits for a lock this connection holds.
-  const waitUntilBlocking = async (holder: Client) => {
+  // Resolves once another session waits for a lock this connection holds. An
+  // operation that settles or never waits ends the test early, so its own
+  // error shows and the connection still closes.
+  const waitUntilBlocking = async (
+    holder: Client,
+    operation: Promise<unknown>,
+  ) => {
+    let settled = false;
+    const settle = () => {
+      settled = true;
+    };
+    operation.then(settle, settle);
+    const deadline = Date.now() + 3_000;
     const isBlocking = async () =>
       (
         await holder.query(
           "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
         )
       ).rowCount === 1;
-    while (!(await isBlocking())) await Bun.sleep(10);
+    while (!(await isBlocking())) {
+      if (settled) {
+        await operation;
+        throw new Error("the operation finished without waiting for the lock");
+      }
+      if (Date.now() > deadline)
+        throw new Error("the operation never waited for the lock");
+      await Bun.sleep(10);
+    }
   };
 
   test("accepting an invitation cannot deadlock with revoking it", async () => {
@@ -3384,7 +3403,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         ),
       });
       accepting.catch(() => undefined);
-      await waitUntilBlocking(revoking);
+      await waitUntilBlocking(revoking, accepting);
       await revoking.query(
         "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
         [invitationId],
@@ -3426,7 +3445,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         },
       );
       deleting.catch(() => undefined);
-      await waitUntilBlocking(sharing);
+      await waitUntilBlocking(sharing, deleting);
       await sharing.query(
         "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
         [member.user.id],
@@ -3471,7 +3490,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         },
       );
       deleting.catch(() => undefined);
-      await waitUntilBlocking(joining);
+      await waitUntilBlocking(joining, deleting);
       const membershipId = crypto.randomUUID();
       await joining.query(
         `INSERT INTO memberships (id, "teamId", "userId", "createdAt") VALUES ($1, $2, $3, now())`,
@@ -3484,7 +3503,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         [teamId],
       );
       await joining.query("COMMIT");
-      await waitUntilBlocking(sharing);
+      await waitUntilBlocking(sharing, deleting);
       await sharing.query(
         "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
         [joiner.user.id],
@@ -3542,7 +3561,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         new Date(deletedAt.getTime() + TEAM_PURGE_AFTER_MS + 1),
       );
       purging.catch(() => undefined);
-      await waitUntilBlocking(accepting);
+      await waitUntilBlocking(accepting, purging);
       await accepting.query(
         "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
         [invitation.invitation.id],
