@@ -3177,6 +3177,56 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     }
   });
 
+  test("expires Security Request Logs as an application role that row-level security binds", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    // The default test role is a superuser, which no policy applies to.
+    const role = `dotrelay_app_${crypto.randomUUID().replaceAll("-", "")}`;
+    const password = crypto.randomUUID();
+    const roleUrl = new URL(testDatabaseUrl);
+    roleUrl.username = role;
+    roleUrl.password = password;
+    const now = new Date();
+    await database.$executeRawUnsafe(
+      `CREATE ROLE ${role} LOGIN PASSWORD '${password}' NOSUPERUSER NOBYPASSRLS; GRANT SELECT, INSERT, DELETE ON TABLE "security_request_logs" TO ${role};`,
+    );
+    const application = createDatabaseClient(roleUrl.toString());
+    const logs = new SecurityRequestLogRepository();
+    const endpointTemplate = "/device";
+    const remaining = () =>
+      database.securityRequestLog.count({ where: { endpointTemplate } });
+    try {
+      for (const offsetMs of [-180_000, -120_000, -60_000, 60_000])
+        await logs.append(application, {
+          ipAddress: "192.0.2.77",
+          endpointTemplate,
+          httpStatus: 302,
+          transferBytes: 0n,
+          requestedAt: new Date(now.getTime() + offsetMs - 60_000),
+          expiresAt: new Date(now.getTime() + offsetMs),
+        });
+      expect(await remaining()).toBe(4);
+      expect(
+        (await logs.expire(application, now, { batchSize: 2 })).count,
+      ).toBe(3);
+      expect(await remaining()).toBe(1);
+
+      // Expiry opens no read path: the setting shows expired rows only, and
+      // without it the application role sees nothing.
+      expect(await application.securityRequestLog.count()).toBe(0);
+      expect(
+        await application.$transaction(async (transaction) => {
+          await transaction.$executeRaw`SELECT set_config('dotrelay.security_request_log_access', 'expiry', true)`;
+          return transaction.securityRequestLog.count();
+        }),
+      ).toBe(0);
+    } finally {
+      await application.$disconnect();
+      await database.$executeRawUnsafe(
+        `REVOKE ALL ON TABLE "security_request_logs" FROM ${role}; DROP ROLE ${role};`,
+      );
+    }
+  });
+
   test("keeps accepted protocol objects and Audit Facts append-only", async () => {
     const { user } = await createAuthorizedDeviceFixture();
     const operations = new OperationRepository();

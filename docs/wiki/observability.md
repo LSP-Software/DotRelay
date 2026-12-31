@@ -113,6 +113,8 @@ an incident reference, an approving security owner, least-privilege temporary ac
 of the access record after the incident. The database additionally applies forced row-level security:
 Security Request Log reads require the explicit `dotrelay.security_request_log_access` transaction
 setting with value `security-response` and membership in the dedicated PostgreSQL
-`dotrelay_security_response` role; the application has no ordinary support read path. The release
+`dotrelay_security_response` role; the application has no ordinary support read path. The
+retention job sets the same setting to `expiry`, which shows its transaction only rows that have
+already expired, so it can delete them. The release
 checklist must record security-review approval of this privacy boundary and verify hosted/self-hosted
 policy parity before production release.
