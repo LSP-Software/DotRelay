@@ -182,6 +182,11 @@ const createMachine = async (server: ReturnType<typeof createServer>) => {
     },
     recordedDevice: () => readDeviceId(deviceMetadataPath(stateDirectory, pin)),
     path: (name: string) => join(stateDirectory, name),
+    // The keychain entries are gone, but the person is still signed in.
+    loseDeviceKeys: () => {
+      for (const name of secrets.keys())
+        if (name.includes("device")) secrets.delete(name);
+    },
     [Symbol.asyncDispose]: () =>
       rm(stateDirectory, { recursive: true, force: true }),
   };
@@ -230,6 +235,22 @@ describe.concurrent("enrolling this machine", () => {
     expect(begin.stderr).toContain("already an active device");
     expect(server.posts).not.toContain("/api/v1/devices/enrollments");
     expect(await machine.recordedDevice()).toBe(String(login.value.deviceId));
+  });
+
+  test("device begin asks for approval when the recorded keys are gone", async () => {
+    const server = createServer();
+    await using machine = await createMachine(server);
+    const login = await machine.run("login");
+    machine.loseDeviceKeys();
+    const begun = await machine.run(
+      "device",
+      "begin",
+      "--output",
+      machine.path("request.json"),
+    );
+    expect(begun.stderr).not.toContain('"ok":false');
+    expect(begun.exitCode).toBe(0);
+    expect(begun.value.deviceId).not.toBe(login.value.deviceId);
   });
 
   test("signing back in to the first account finds its Device again", async () => {

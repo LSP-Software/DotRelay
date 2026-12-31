@@ -292,6 +292,21 @@ const isUsableLocalDevice = async (
   }
 };
 
+// The same, where missing or damaged keys only mean that Device can't be used.
+const hasUsableLocalDevice = (
+  options: WorkflowOptions,
+  deviceId: string,
+): Promise<boolean> =>
+  isUsableLocalDevice(options, deviceId).catch((error: unknown) => {
+    if (
+      error instanceof CliError &&
+      (error.code === "device_bundle_missing" ||
+        error.code === "device_bundle_invalid")
+    )
+      return false;
+    throw error;
+  });
+
 export const enrollFirstDevice = async (
   options: WorkflowOptions,
 ): Promise<
@@ -336,19 +351,7 @@ export const enrollFirstDevice = async (
   // account's Device and its Account Master Key are still here.
   if (!options.deviceId)
     for (const candidate of await otherLocalDeviceIds(options, localDeviceId))
-      if (
-        await isUsableLocalDevice(options, candidate).catch(
-          (error: unknown) => {
-            if (
-              error instanceof CliError &&
-              (error.code === "device_bundle_missing" ||
-                error.code === "device_bundle_invalid")
-            )
-              return false;
-            throw error;
-          },
-        )
-      ) {
+      if (await hasUsableLocalDevice(options, candidate)) {
         await writeDeviceId(metadataPath, options.profile.pin, candidate);
         return existingDevice(candidate);
       }
@@ -549,7 +552,7 @@ export const beginDeviceEnrollment = async (
   const recorded = await readDeviceId(
     deviceMetadataPath(options.stateDirectory, options.profile.pin),
   );
-  if (recorded && (await isUsableLocalDevice(options, recorded)))
+  if (recorded && (await hasUsableLocalDevice(options, recorded)))
     throw new CliError(
       "conflict",
       "This machine is already an active device on your account, so there's nothing to enroll. Run dotrelay device begin on the machine you want to add.",
@@ -871,14 +874,7 @@ export const completeDeviceEnrollment = async (
   if (
     recorded &&
     recorded.toLowerCase() !== artifact.deviceId.toLowerCase() &&
-    (await isUsableLocalDevice(options, recorded).catch((error: unknown) => {
-      if (
-        error instanceof CliError &&
-        ["device_bundle_missing", "device_bundle_invalid"].includes(error.code)
-      )
-        return false;
-      throw error;
-    }))
+    (await hasUsableLocalDevice(options, recorded))
   )
     throw new CliError(
       "conflict",
