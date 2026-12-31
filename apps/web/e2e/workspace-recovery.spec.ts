@@ -1045,6 +1045,9 @@ test.describe("workspace recovery", () => {
       .getByTestId("recovery-code-confirmation")
       .fill(rotatedCode);
     await codeDialog.getByRole("button", { name: "I saved it" }).click();
+    // The dialog closes once the new code is published. Reloading sooner
+    // cancels that, and the first code stays valid.
+    await expect(codeDialog).toBeHidden();
 
     // The retired code is rejected; the rotation is permanent, so the next
     // visit unlocks with the new code only.
