@@ -58,6 +58,13 @@ export class AccountDeletedError extends Error {
   }
 }
 
+class JoinedTeamError extends Error {
+  constructor() {
+    super("the User joined a Team while their account was being deleted");
+    this.name = "JoinedTeamError";
+  }
+}
+
 /**
  * Soft-deletes a Team inside the caller's transaction: every Membership
  * ends, pending invitations are revoked, and the Team is ARCHIVED with
@@ -314,6 +321,18 @@ const loadDeletionPlan = async (
   return Object.freeze({ blockingTeams, teamsDeleted, teamsLeft });
 };
 
+const memberTeamIds = async (
+  transaction: PersistenceClient,
+  userId: string,
+): Promise<readonly string[]> =>
+  (
+    await transaction.membership.findMany({
+      where: { userId, lifecycle: { not: "REMOVED" } },
+      select: { teamId: true },
+      orderBy: { teamId: "asc" },
+    })
+  ).map((membership) => membership.teamId);
+
 const tombstoneSubject = (userId: string) => `deleted:${userId}`;
 
 // The account data export (ADR 0018). Metadata only: no ciphertext, wrapped
@@ -343,7 +362,30 @@ export class AccountLifecycleRepository {
     const userId = input.operation.actorUserId;
     if (input.confirmUserId !== userId)
       throw new AccountDeletionConfirmationError();
+    // A User who joins a Team between the two reads below needs that Team
+    // locked too, and only a new transaction can lock it before the User.
+    for (let attempt = 1; ; attempt += 1)
+      try {
+        return await this.deleteAccountOnce(database, input);
+      } catch (error) {
+        if (!(error instanceof JoinedTeamError) || attempt === 3) throw error;
+      }
+  }
+
+  private async deleteAccountOnce(
+    database: TransactionDatabase,
+    input: Readonly<{
+      readonly operation: OperationInput;
+      readonly now?: Date;
+    }>,
+  ) {
+    const userId = input.operation.actorUserId;
     return inLifecycleTransaction(database, async (transaction) => {
+      // Lock every Team the User belongs to, in id order, then the User, as
+      // sharing keys with the User does. The User lock stops new Memberships.
+      const lockedTeamIds = new Set(await memberTeamIds(transaction, userId));
+      for (const teamId of lockedTeamIds)
+        await transaction.$executeRaw`SELECT "id" FROM "teams" WHERE "id" = ${teamId}::uuid FOR UPDATE`;
       await transaction.$executeRaw`SELECT "id" FROM "users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
       const operation = await this.operations.begin(
         transaction,
@@ -355,16 +397,9 @@ export class AccountLifecycleRepository {
         select: { authSubject: true, githubSubject: true, deletedAt: true },
       });
       if (!user || user.deletedAt) throw new AccountDeletedError();
-      // Lock every Team the User belongs to, in id order, before deciding.
-      const teamIds = (
-        await transaction.membership.findMany({
-          where: { userId, lifecycle: { not: "REMOVED" } },
-          select: { teamId: true },
-          orderBy: { teamId: "asc" },
-        })
-      ).map((membership) => membership.teamId);
-      for (const teamId of teamIds)
-        await transaction.$executeRaw`SELECT "id" FROM "teams" WHERE "id" = ${teamId}::uuid FOR UPDATE`;
+      const teamIds = await memberTeamIds(transaction, userId);
+      if (teamIds.some((teamId) => !lockedTeamIds.has(teamId)))
+        throw new JoinedTeamError();
       const plan = await loadDeletionPlan(transaction, userId);
       if (plan.blockingTeams.length > 0) throw new OwnerTransferRequiredError();
       const now = input.now ?? new Date();

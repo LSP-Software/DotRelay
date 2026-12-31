@@ -3288,6 +3288,17 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     return { ...member, membership };
   };
 
+  // Resolves once another session waits for a lock this connection holds.
+  const waitUntilBlocking = async (holder: Client) => {
+    const isBlocking = async () =>
+      (
+        await holder.query(
+          "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+      ).rowCount === 1;
+    while (!(await isBlocking())) await Bun.sleep(10);
+  };
+
   test("accepting an invitation cannot deadlock with revoking it", async () => {
     if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
     const { device, teamId, user } = await createProjectFixture("accept-race");
@@ -3325,13 +3336,7 @@ integrationDescribe("PostgreSQL persistence integration", () => {
         ),
       });
       accepting.catch(() => undefined);
-      const isQueued = async () =>
-        (
-          await revoking.query(
-            "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-          )
-        ).rowCount === 1;
-      while (!(await isQueued())) await Bun.sleep(10);
+      await waitUntilBlocking(revoking);
       await revoking.query(
         "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
         [invitationId],
@@ -3342,6 +3347,110 @@ integrationDescribe("PostgreSQL persistence integration", () => {
       });
     } finally {
       await revoking.end();
+    }
+  });
+
+  test("deleting an account cannot deadlock with sharing keys with that User", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { teamId, user } = await createProjectFixture("delete-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const member = await addActiveMember(teamId, profile.serverProfileId);
+    // Sharing Project keys locks the Team first and the User second. Hold the
+    // Team while the deletion queues.
+    const sharing = new Client({ connectionString: testDatabaseUrl.href });
+    await sharing.connect();
+    try {
+      await sharing.query("BEGIN");
+      await sharing.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const deleting = new AccountLifecycleRepository().deleteAccount(
+        database,
+        {
+          confirmUserId: member.user.id,
+          operation: {
+            ...(await createOperationInput(member.user.id, "delete-race")),
+            actorDeviceId: member.device.id,
+          },
+        },
+      );
+      deleting.catch(() => undefined);
+      await waitUntilBlocking(sharing);
+      await sharing.query(
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
+        [member.user.id],
+      );
+      await sharing.query("COMMIT");
+      await deleting;
+    } finally {
+      await sharing.end();
+    }
+    expect(
+      await database.membership.findUniqueOrThrow({
+        where: { id: member.membership.id },
+      }),
+    ).toMatchObject({ lifecycle: "REMOVED" });
+  });
+
+  test("deleting an account locks a Team joined while the deletion waited", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { teamId, user } = await createProjectFixture("delete-join-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const joiner = await createUserAndDevice(profile.serverProfileId);
+    const joining = new Client({ connectionString: testDatabaseUrl.href });
+    const sharing = new Client({ connectionString: testDatabaseUrl.href });
+    await joining.connect();
+    await sharing.connect();
+    try {
+      await joining.query("BEGIN");
+      await joining.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [
+        joiner.user.id,
+      ]);
+      const deleting = new AccountLifecycleRepository().deleteAccount(
+        database,
+        {
+          confirmUserId: joiner.user.id,
+          operation: {
+            ...(await createOperationInput(joiner.user.id, "delete-join")),
+            actorDeviceId: joiner.device.id,
+          },
+        },
+      );
+      deleting.catch(() => undefined);
+      await waitUntilBlocking(joining);
+      const membershipId = crypto.randomUUID();
+      await joining.query(
+        `INSERT INTO memberships (id, "teamId", "userId", "createdAt") VALUES ($1, $2, $3, now())`,
+        [membershipId, teamId, joiner.user.id],
+      );
+      await sharing.query("BEGIN");
+      // The insert above holds a key share on the Team, which this allows.
+      await sharing.query(
+        "SELECT id FROM teams WHERE id = $1 FOR NO KEY UPDATE",
+        [teamId],
+      );
+      await joining.query("COMMIT");
+      await waitUntilBlocking(sharing);
+      await sharing.query(
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
+        [joiner.user.id],
+      );
+      await sharing.query("COMMIT");
+      await deleting;
+      expect(
+        await database.membership.findUniqueOrThrow({
+          where: { id: membershipId },
+        }),
+      ).toMatchObject({ lifecycle: "REMOVED" });
+    } finally {
+      await joining.end();
+      await sharing.end();
     }
   });
 
