@@ -1,9 +1,11 @@
 import {
   bytesToUuid,
+  CBOR_LIMITS,
   type CborValue,
   canonicalEncode,
   checkRevisionAuthoredAt,
   chooseRevisionAuthoredAtMs,
+  createProblem,
   decodeCiphertextEnvelope,
   encodeProtocolObject,
   type FinalizePublicationRequest,
@@ -31,6 +33,7 @@ import {
   verifySignedProtocolObject,
 } from "../trust/verify";
 import { validateRevisionManifest } from "./manifest";
+import { ProtocolTransportError } from "./transport-error";
 
 export type PublicationReview = Readonly<{
   readonly accepted: boolean;
@@ -501,6 +504,50 @@ export const validatePublicationVariables = (
   return null;
 };
 
+/**
+ * How many added or edited Variables fit a number of staged objects. Each
+ * takes a definition lane and a Value lane, and the operation also stages a
+ * Manifest descriptor, the Revision and the command.
+ */
+export const variablesForStagedObjects = (objects: number): number =>
+  Math.floor((objects - 3) / 2);
+
+/** How many added or edited Variables one Revision can carry. */
+export const MAX_REVISION_VARIABLES = variablesForStagedObjects(
+  CBOR_LIMITS.maxStagingObjects,
+);
+
+/** The changes do not fit one Revision. Nothing was sent to the service. */
+export class PublicationTooLargeError extends ProtocolTransportError {
+  constructor(message: string) {
+    super(createProblem("payload_too_large"));
+    this.name = "PublicationTooLargeError";
+    this.message = message;
+  }
+}
+
+const KEEP_PUBLISHED =
+  "Nothing was published. Publish some of the changes first, then the rest. Keep the variables you already published in your file, because removing one deletes it.";
+
+const requireRevisionSize = (
+  changedCount: number,
+  objects: readonly StagedPublicationObject[],
+  commandBytes: Uint8Array,
+): void => {
+  if (objects.length + 1 > CBOR_LIMITS.maxStagingObjects)
+    throw new PublicationTooLargeError(
+      `This changes ${changedCount} variables, and one revision can add or edit at most ${MAX_REVISION_VARIABLES}. ${KEEP_PUBLISHED}`,
+    );
+  const bytes = objects.reduce(
+    (total, object) => total + object.bytes.length,
+    commandBytes.length,
+  );
+  if (bytes > CBOR_LIMITS.maxStagingBytes)
+    throw new PublicationTooLargeError(
+      `These changes are ${Math.ceil(bytes / 2 ** 20)} MiB once encrypted, and one revision can hold at most ${CBOR_LIMITS.maxStagingBytes / 2 ** 20} MiB. ${KEEP_PUBLISHED}`,
+    );
+};
+
 const makeLane = async (
   input: Readonly<{
     readonly context: PublicationContext;
@@ -799,6 +846,7 @@ export const createPublicationArtifacts = async (
   );
   stagedObjects.push({ objectId: revision.id, bytes: revision.bytes });
   const command = revision;
+  requireRevisionSize(changed.length, stagedObjects, command.bytes);
   const request: FinalizePublicationRequest = {
     environmentId: context.environmentId,
     expectedHeadId: context.expectedHeadId,
