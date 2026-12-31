@@ -251,6 +251,40 @@ describe.skipIf(process.platform === "win32")("install.sh", () => {
     expect(result.stdout).toContain("installed dotrelay 2.0.0-alpha.1");
   });
 
+  // Debian and Ubuntu's musl package adds /lib/ld-musl-* beside glibc.
+  for (const { libc, ldd, supported } of [
+    {
+      libc: "glibc with the musl package",
+      ldd: "echo 'ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39'",
+      supported: true,
+    },
+    {
+      libc: "musl",
+      ldd: "echo 'musl libc (x86_64)' >&2; exit 1",
+      supported: false,
+    },
+    { libc: "musl without ldd", ldd: "exit 127", supported: false },
+  ])
+    test.skipIf(process.platform !== "linux")(
+      `${supported ? "installs" : "refuses to install"} on ${libc}`,
+      async () => {
+        const stubs = await mkdtemp(join(work, "libc-"));
+        for (const [name, body] of [
+          ["ldd", ldd],
+          ["ls", 'case "$1" in /lib/ld-musl-*) exit 0 ;; esac; exit 2'],
+        ] as const)
+          await writeFile(join(stubs, name), `#!/bin/sh\n${body}\n`, {
+            mode: 0o755,
+          });
+        const result = await install("sh", {
+          DOTRELAY_VERSION: "v1.2.3",
+          PATH: `${stubs}:${process.env.PATH ?? ""}`,
+        });
+        expect(result.stderr).toContain(supported ? "" : "uses musl libc");
+        expect(result.exitCode).toBe(supported ? 0 : 1);
+      },
+    );
+
   test("names DOTRELAY_VERSION when there is no release at all", async () => {
     latest = null;
     listed = [];

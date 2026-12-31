@@ -121,8 +121,15 @@ valid_tag() {
 detect_platform() {
   case "$(uname -s)" in
     Linux)
-      # The Linux binaries link against glibc.
-      if ldd --version 2>&1 | grep -qi musl || ls /lib/ld-musl-* >/dev/null 2>&1; then
+      # The Linux binaries link against glibc. A glibc system can have musl's
+      # loader too (Debian's musl package), so the loader only counts when ldd
+      # does not name the libc.
+      case "$(ldd --version 2>&1)" in
+        *musl*) musl=yes ;;
+        *GLIBC* | *"GNU libc"* | *"Free Software Foundation"*) musl=no ;;
+        *) if ls /lib/ld-musl-* >/dev/null 2>&1; then musl=yes; else musl=no; fi ;;
+      esac
+      if [ "$musl" = yes ]; then
         fail "this system uses musl libc; DotRelay's Linux binaries need glibc"
       fi
       echo linux
