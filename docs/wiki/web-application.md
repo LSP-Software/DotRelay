@@ -84,7 +84,8 @@ you reveal them on this Device, and a masked Value is never written into the pag
 key, so signing in again restores it. On a shared computer, choose **Sign out and forget this
 browser**: it also deletes the sealed account key, the Device keys, and the trust pins, so the next
 person to sign in to the same GitHub account gets nothing. Signing in again then enrolls a new
-Device that needs a Recovery Code, a transfer, or a passkey to unlock.
+Device that needs the Recovery Code to unlock: a passkey, password, or transfer works only in a
+browser that is already set up.
 
 New Variables require explicit ownership. Shared Values are Team-readable. A User-defined Value is
 readable only by that User's authorized Devices. Live Variable names remain unique. Deletion stages
