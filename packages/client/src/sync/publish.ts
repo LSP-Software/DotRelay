@@ -5,10 +5,12 @@ import {
   MAX_REVISION_VARIABLES,
   type PublicationArtifacts,
   type PublicationContext,
+  PublicationTooLargeError,
   type PublicationVariable,
   reviewPublication,
+  stagedLaneCount,
+  stagedObjectCount,
   validatePublicationVariables,
-  variablesForStagedObjects,
 } from "./publication";
 import { PublicationUncertainError } from "./publication-recovery";
 import type { ProtocolTransport } from "./transport";
@@ -16,9 +18,7 @@ import { ProtocolTransportError } from "./transport-error";
 
 // Half of what the staging quota holds. An interrupted run can leave one
 // Revision staged until it expires, and the next run's must still fit.
-const SPLIT_REVISION_VARIABLES = variablesForStagedObjects(
-  CBOR_LIMITS.maxStagingObjects / 2,
-);
+const SPLIT_REVISION_OBJECTS = CBOR_LIMITS.maxStagingObjects / 2;
 const SPLIT_REVISION_BYTES = CBOR_LIMITS.maxStagingBytes / 2;
 
 const RATE_LIMIT_ATTEMPTS = 3;
@@ -39,42 +39,99 @@ const stagedBytes = (variable: PublicationVariable): number =>
       encodedLength(variable.value ?? "")) +
   8 * 1024;
 
+const sum = (
+  variables: readonly PublicationVariable[],
+  measure: (variable: PublicationVariable) => number,
+): number =>
+  variables.reduce((total, variable) => total + measure(variable), 0);
+
+/**
+ * The changes in an order that never leaves two live Variables with one name,
+ * wherever it stops. Deletions free their names first. A Variable that takes
+ * a name another one is giving up comes after it, and Variables that exchange
+ * names form one group, which has to be published in one Revision.
+ */
+const orderedGroups = (
+  changed: readonly PublicationVariable[],
+): readonly (readonly PublicationVariable[])[] => {
+  const renamedFrom = new Map<string, PublicationVariable>();
+  for (const variable of changed)
+    if (
+      !variable.tombstone &&
+      variable.previousName !== undefined &&
+      variable.previousName !== variable.name
+    )
+      renamedFrom.set(variable.previousName, variable);
+  const groups: (readonly PublicationVariable[])[] = changed
+    .filter((variable) => variable.tombstone)
+    .map((variable) => [variable]);
+  const placed = new Set<PublicationVariable>();
+  for (const variable of changed) {
+    if (variable.tombstone) continue;
+    // Follow who holds each wanted name until one is free or it comes round.
+    const waiting = new Set<PublicationVariable>();
+    let next: PublicationVariable | undefined = variable;
+    while (next && !placed.has(next) && !waiting.has(next)) {
+      waiting.add(next);
+      next = renamedFrom.get(next.name);
+    }
+    const chain = [...waiting];
+    for (const member of chain) placed.add(member);
+    if (next && waiting.has(next))
+      groups.push(chain.splice(chain.indexOf(next)));
+    groups.push(...chain.reverse().map((member) => [member]));
+  }
+  return groups;
+};
+
 /**
  * Groups changed Variables into the Revisions that publish them: one when
- * they fit, otherwise several. Deletions go first, so a name that moves to a
- * new Variable is never live twice between two Revisions.
+ * they fit the staging quota, otherwise, or when `split` asks for it, several
+ * of at most half the quota. Stopping between any two leaves every live name
+ * unique.
  */
 export const planRevisions = (
   variables: readonly PublicationVariable[],
+  options: Readonly<{ readonly split?: boolean }> = {},
 ): readonly (readonly PublicationVariable[])[] => {
   const changed = variables.filter((variable) => variable.hasDraftChange);
-  const totalBytes = changed.reduce(
-    (total, variable) => total + stagedBytes(variable),
-    0,
-  );
+  const fits = (
+    revision: readonly PublicationVariable[],
+    objects: number,
+    bytes: number,
+  ): boolean =>
+    stagedObjectCount(revision) <= objects &&
+    sum(revision, stagedBytes) <= bytes;
   if (
-    changed.length <= MAX_REVISION_VARIABLES &&
-    totalBytes <= CBOR_LIMITS.maxStagingBytes
+    !options.split &&
+    fits(changed, CBOR_LIMITS.maxStagingObjects, CBOR_LIMITS.maxStagingBytes)
   )
     return Object.freeze([Object.freeze(changed)]);
   const revisions: PublicationVariable[][] = [];
+  let objects = 0;
   let bytes = 0;
-  for (const variable of [
-    ...changed.filter((candidate) => candidate.tombstone),
-    ...changed.filter((candidate) => !candidate.tombstone),
-  ]) {
+  for (const group of orderedGroups(changed)) {
+    if (
+      !fits(group, CBOR_LIMITS.maxStagingObjects, CBOR_LIMITS.maxStagingBytes)
+    )
+      throw new PublicationTooLargeError(
+        `${group.length} variables exchange names with each other, so they have to be published together, and that is more than one revision can hold (${MAX_REVISION_VARIABLES} variables or ${CBOR_LIMITS.maxStagingBytes / 2 ** 20} MiB). Nothing was published. Give some of them names nothing else uses, publish, then give them their final names.`,
+      );
+    const groupObjects = sum(group, stagedLaneCount);
+    const groupBytes = sum(group, stagedBytes);
     const current = revisions.at(-1);
-    const size = stagedBytes(variable);
     if (
       !current ||
-      current.length >= SPLIT_REVISION_VARIABLES ||
-      bytes + size > SPLIT_REVISION_BYTES
+      objects + groupObjects > SPLIT_REVISION_OBJECTS ||
+      bytes + groupBytes > SPLIT_REVISION_BYTES
     ) {
-      revisions.push([variable]);
-      bytes = size;
+      revisions.push([...group]);
+      objects = stagedObjectCount(group);
+      bytes = groupBytes;
     } else {
-      current.push(variable);
-      bytes += size;
+      current.push(...group);
+      objects += groupObjects;
+      bytes += groupBytes;
     }
   }
   return Object.freeze(revisions.map((revision) => Object.freeze(revision)));
@@ -159,11 +216,18 @@ const publishRevision = async (
   }
 };
 
+const refusedForSize = (error: unknown): boolean =>
+  error instanceof ProtocolTransportError &&
+  error.problem.code === "payload_too_large";
+
 /**
  * Publishes the changed Variables, as a chain of Revisions when they do not
  * fit one. Each Revision is published whole and builds on the one before, so
  * stopping anywhere leaves a valid Environment that holds only complete
  * Variables. A Rollback is never split: it either fits or is refused.
+ *
+ * Objects an interrupted run left behind count against the same quota, so a
+ * Revision that would fit alone can be refused. It is then sent in parts.
  *
  * Returns the artifacts of every Revision, the head last. A failure before
  * the first Revision is thrown unchanged; a later one is thrown as
@@ -195,7 +259,12 @@ export const publishVariables = async (
   const published: PublicationArtifacts[] = [];
   let publishedVariables = 0;
   let context = input.context;
-  for (const revision of revisions)
+  const queue = [...revisions];
+  for (
+    let revision = queue.shift();
+    revision !== undefined;
+    revision = queue.shift()
+  )
     try {
       const artifacts = await createPublicationArtifacts(revision, context);
       assertPublicationAccepted(reviewPublication(artifacts.commandBytes));
@@ -213,6 +282,13 @@ export const publishVariables = async (
         authoredAtNotBeforeMs: Number(artifacts.request.revision.authoredAtMs),
       };
     } catch (error) {
+      if (input.context.mutation !== "ROLLBACK" && refusedForSize(error)) {
+        const parts = planRevisions(revision, { split: true });
+        if (parts.length > 1) {
+          queue.unshift(...parts);
+          continue;
+        }
+      }
       if (published.length === 0) throw error;
       throw new PartialPublicationError(
         Object.freeze(published),

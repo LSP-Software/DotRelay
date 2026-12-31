@@ -99,6 +99,12 @@ export type PublicationVariable = Readonly<{
   readonly required: boolean;
   readonly tombstone?: boolean;
   readonly hasDraftChange: boolean;
+  /**
+   * The live name this edit replaces, when it renames the Variable. It is
+   * never published; it keeps two live Variables from sharing a name when a
+   * publication is split.
+   */
+  readonly previousName?: string;
 }>;
 
 export type PublicationMutationKind =
@@ -504,17 +510,29 @@ export const validatePublicationVariables = (
   return null;
 };
 
-/**
- * How many added or edited Variables fit a number of staged objects. Each
- * takes a definition lane and a Value lane, and the operation also stages a
- * Manifest descriptor, the Revision and the command.
- */
-export const variablesForStagedObjects = (objects: number): number =>
-  Math.floor((objects - 3) / 2);
+// Every operation also stages a Manifest descriptor, the Revision and the
+// command.
+const REVISION_OVERHEAD_OBJECTS = 3;
+
+const writesValue = (variable: PublicationVariable): boolean =>
+  !variable.tombstone && variable.value !== null;
+
+/** The lanes one changed Variable stages: its definition, and any Value. */
+export const stagedLaneCount = (variable: PublicationVariable): number =>
+  writesValue(variable) ? 2 : 1;
+
+/** Everything a Revision of these changes counts against the staging quota. */
+export const stagedObjectCount = (
+  changed: readonly PublicationVariable[],
+): number =>
+  changed.reduce(
+    (total, variable) => total + stagedLaneCount(variable),
+    REVISION_OVERHEAD_OBJECTS,
+  );
 
 /** How many added or edited Variables one Revision can carry. */
-export const MAX_REVISION_VARIABLES = variablesForStagedObjects(
-  CBOR_LIMITS.maxStagingObjects,
+export const MAX_REVISION_VARIABLES = Math.floor(
+  (CBOR_LIMITS.maxStagingObjects - REVISION_OVERHEAD_OBJECTS) / 2,
 );
 
 /** The changes do not fit one Revision. Nothing was sent to the service. */
@@ -738,7 +756,7 @@ export const createPublicationArtifacts = async (
         definition.fill(0);
       }
     }
-    if (!variable.tombstone && variable.value !== null) {
+    if (writesValue(variable)) {
       const value = new TextEncoder().encode(variable.value ?? "");
       try {
         const valueLane = await makeLane({

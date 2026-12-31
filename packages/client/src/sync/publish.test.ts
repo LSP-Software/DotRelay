@@ -195,6 +195,59 @@ const live = (
       .map(({ name, value }) => [name, value]),
   );
 
+/** What a run that was killed before finalize leaves behind. */
+const stageLeftovers = async (transport: ProtocolTransport, count: number) => {
+  const operation = {
+    operationId: crypto.randomUUID(),
+    deviceId: ids.actorDeviceId,
+  };
+  await transport.begin({
+    ...operation,
+    kind: "REVISION_PUBLICATION",
+    commandBytes: new Uint8Array(1),
+    commandDigest: new Uint8Array(48),
+  });
+  for (let index = 1; index < count; index += 1)
+    await transport.stage({
+      ...operation,
+      objectId: crypto.randomUUID(),
+      bytes: new Uint8Array(1),
+    });
+};
+
+/**
+ * The live names after each Revision of a plan, starting from the names the
+ * Variables have now.
+ */
+const namesAfterEach = (
+  start: readonly PublicationVariable[],
+  plan: readonly (readonly PublicationVariable[])[],
+) => {
+  const names = new Map(start.map(({ id, name }) => [id, name]));
+  return plan.map((revision) => {
+    for (const { id, name, tombstone } of revision)
+      if (tombstone) names.delete(id);
+      else names.set(id, name);
+    return [...names.values()];
+  });
+};
+
+/** Gives the Variable at each index the current name of another index. */
+const rename = (
+  current: readonly PublicationVariable[],
+  takes: Readonly<Record<number, number>>,
+): readonly PublicationVariable[] =>
+  current.map((variable, index) => {
+    const from = takes[index];
+    return from === undefined
+      ? variable
+      : {
+          ...variable,
+          name: current[from]?.name ?? "",
+          previousName: variable.name,
+        };
+  });
+
 describe("one Revision's size", () => {
   test("the largest Revision fits the staging quota and one more Variable is refused by name", async () => {
     const largest = await createPublicationArtifacts(
@@ -233,6 +286,30 @@ describe("publishing more than one Revision holds", () => {
     expect(planRevisions(variables(MAX_REVISION_VARIABLES))).toHaveLength(1);
     expect(planRevisions(variables(MAX_REVISION_VARIABLES + 1))).toHaveLength(
       3,
+    );
+  });
+
+  test("counts what is staged, so a deletion takes one object, not two", async () => {
+    const renamed = [
+      ...variables(70, { tombstone: true, value: null }),
+      ...variables(70),
+    ];
+    expect(planRevisions(renamed)).toHaveLength(1);
+    const artifacts = await createPublicationArtifacts(renamed, {
+      ...emptyEnvironment,
+      mutation: "MANIFEST_UPDATE",
+      expectedHeadId: crypto.randomUUID(),
+      expectedHeadHash: new Uint8Array(48).fill(1),
+    });
+    expect(artifacts.stagedObjects.length + 1).toBe(213);
+    // 126 additions and one deletion stage exactly 256 objects.
+    const deletions = variables(2, { tombstone: true, value: null });
+    const additions = variables(MAX_REVISION_VARIABLES);
+    expect(planRevisions([...additions, ...deletions.slice(1)])).toHaveLength(
+      1,
+    );
+    expect(planRevisions([...additions, ...deletions]).length).toBeGreaterThan(
+      1,
     );
   });
 
@@ -343,27 +420,42 @@ describe("publishing more than one Revision holds", () => {
   test("objects left by a killed run do not block the next one", async () => {
     const service = createService();
     // A split Revision stages at most 127 objects, its command included.
-    const leftover = crypto.randomUUID();
-    await service.transport.begin({
-      operationId: leftover,
-      deviceId: ids.actorDeviceId,
-      kind: "REVISION_PUBLICATION",
-      commandBytes: new Uint8Array(1),
-      commandDigest: new Uint8Array(48),
-    });
-    for (let index = 0; index < 126; index += 1)
-      await service.transport.stage({
-        operationId: leftover,
-        deviceId: ids.actorDeviceId,
-        objectId: crypto.randomUUID(),
-        bytes: new Uint8Array(1),
-      });
+    await stageLeftovers(service.transport, 127);
     await publishVariables({
       transport: service.transport,
       variables: variables(140),
       context: emptyEnvironment,
     });
     expect(Object.keys(live(await service.read()))).toHaveLength(140);
+  });
+
+  test("a Revision the leftovers leave no room for is sent in parts", async () => {
+    const service = createService();
+    await stageLeftovers(service.transport, 127);
+    const progress: number[] = [];
+    await publishVariables({
+      transport: service.transport,
+      variables: variables(78),
+      context: emptyEnvironment,
+      onPublished: (count) => progress.push(count),
+    });
+    expect(progress).toEqual([62, 78]);
+    expect(Object.keys(live(await service.read()))).toHaveLength(78);
+    expect(service.stagedCount()).toBe(127);
+  });
+
+  test("a quota with no room for the parts either is reported, not retried forever", async () => {
+    const service = createService();
+    await stageLeftovers(service.transport, 250);
+    await expect(
+      publishVariables({
+        transport: service.transport,
+        variables: variables(78),
+        context: emptyEnvironment,
+      }),
+    ).rejects.toMatchObject({ problem: { code: "payload_too_large" } });
+    expect(service.revisions).toHaveLength(0);
+    expect(service.stagedCount()).toBe(250);
   });
 
   test("a teammate's Revision in between stops the rest instead of overwriting it", async () => {
@@ -442,5 +534,87 @@ describe("publishing more than one Revision holds", () => {
       }),
     ).rejects.toBeInstanceOf(PublicationTooLargeError);
     expect(service.revisions).toHaveLength(0);
+  });
+});
+
+describe("renaming across Revisions", () => {
+  test("no interruption leaves two live Variables with one name", () => {
+    const current = variables(200);
+    const cases: Record<string, readonly PublicationVariable[]> = {
+      swap: rename(current, { 0: 199, 199: 0 }),
+      cycle: rename(current, { 0: 80, 80: 160, 160: 0 }),
+      // Index 0 takes the name 100 gives up, which takes the one 199 does.
+      chain: rename(current, { 0: 100, 100: 199 }).map((variable, index) =>
+        index === 199
+          ? { ...variable, name: "FREE", previousName: variable.name }
+          : variable,
+      ),
+      freedByDeletion: rename(current, { 0: 199 }).map((variable, index) =>
+        index === 199
+          ? { ...variable, tombstone: true, value: null }
+          : variable,
+      ),
+    };
+    for (const [name, draft] of Object.entries(cases)) {
+      const plan = planRevisions(draft);
+      expect(plan.length, name).toBeGreaterThan(1);
+      expect(new Set(plan.flat()), name).toEqual(new Set(draft));
+      expect(plan.flat(), name).toHaveLength(draft.length);
+      for (const names of namesAfterEach(current, plan))
+        expect(new Set(names).size, name).toBe(names.length);
+    }
+  });
+
+  test("an exchange larger than one part still goes in one Revision", () => {
+    const current = variables(200);
+    const cycle = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [index, (index + 1) % 100]),
+    );
+    const plan = planRevisions(rename(current, cycle));
+    expect(plan.map((revision) => revision.length)).toEqual([100, 62, 38]);
+  });
+
+  test("an exchange no Revision can hold is refused before anything is sent", async () => {
+    const service = createService();
+    const current = variables(127);
+    const cycle = Object.fromEntries(
+      current.map((_, index) => [index, (index + 1) % 127]),
+    );
+    const refused = publishVariables({
+      transport: service.transport,
+      variables: rename(current, cycle),
+      context: emptyEnvironment,
+    });
+    await expect(refused).rejects.toBeInstanceOf(PublicationTooLargeError);
+    await expect(refused).rejects.toThrow(
+      "127 variables exchange names with each other",
+    );
+    expect(service.stagedCount()).toBe(0);
+    expect(service.revisions).toHaveLength(0);
+  });
+
+  test("a draft reconciled with the Environment carries the names it replaces", () => {
+    const remote = variables(130).map((variable) => ({
+      ...variable,
+      tombstone: false,
+    }));
+    const draft = rename(remote, { 0: 129, 129: 0 }).map(
+      ({ previousName: _previousName, ...variable }) => ({
+        ...variable,
+        tombstone: false,
+        value: `${variable.value}-edited`,
+      }),
+    );
+    const { merged, conflicts } = reconcilePublicationBaseline({
+      baseline: remote,
+      draft,
+      remote,
+      remoteChangedVariableIds: new Set(),
+    });
+    expect(conflicts).toEqual([]);
+    const plan = planRevisions(merged);
+    expect(plan.length).toBeGreaterThan(1);
+    for (const names of namesAfterEach(remote, plan))
+      expect(new Set(names).size).toBe(names.length);
   });
 });
