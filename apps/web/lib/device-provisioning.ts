@@ -11,6 +11,7 @@ import { bytesToHex } from "@/lib/account-keys";
 import {
   probeBrowserLocalStorage,
   readStoredBrowserDeviceId,
+  restoreStoredBrowserDeviceId,
   writeStoredBrowserDeviceId,
 } from "@/lib/browser-storage";
 import { describeThisBrowser } from "@/lib/device-describe";
@@ -176,6 +177,24 @@ export const provisionBrowserDevice = async (
         pinKey,
         Object.freeze({ bootstrap, operationId }),
       );
+    // Save the keys before the server creates the Device. If the reply is
+    // lost and the tab closes, the account would otherwise keep a Device
+    // whose keys nobody has, and ask for a recovery code that was never
+    // made. A failed save is reported after the request, as before.
+    const previousDeviceId = readStoredBrowserDeviceId(
+      pin.origin,
+      pin.serverProfileId,
+    );
+    try {
+      await createBrowserDeviceStorage(pin).save(bootstrap.bundle);
+      writeStoredBrowserDeviceId(
+        pin.origin,
+        pin.serverProfileId,
+        bootstrap.deviceId,
+      );
+    } catch {
+      // persistDeviceLocally tries again and tells the person.
+    }
     let response: Response;
     try {
       response = await fetch(`${apiOrigin}/api/v1/devices/bootstrap`, {
@@ -210,6 +229,15 @@ export const provisionBrowserDevice = async (
       );
     }
     if (!response.ok) {
+      // A refusal created nothing. After a server error it might have, so
+      // the saved keys stay in case the Device exists.
+      if (response.status < 500)
+        restoreStoredBrowserDeviceId(
+          pin.origin,
+          pin.serverProfileId,
+          bootstrap.deviceId,
+          previousDeviceId,
+        );
       const body = (await response.json().catch(() => null)) as {
         readonly code?: unknown;
       } | null;
