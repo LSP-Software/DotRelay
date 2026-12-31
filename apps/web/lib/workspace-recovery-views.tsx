@@ -199,8 +199,8 @@ export const RecoveryArea = ({
         <>
           <h2 className="font-heading text-lg font-semibold">Recovery</h2>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-            If you lose every device, you need one of these to get your values
-            back. Nobody else can recover them for you.
+            If you lose every device, only your recovery code can get your
+            values back. Nobody else can recover them for you.
           </p>
         </>
       )}
@@ -553,7 +553,7 @@ export const RecoveryArea = ({
               <CardDescription>
                 Only your devices can decrypt your values. Signing in with
                 GitHub only tells DotRelay who you are. If you lose every device
-                and every recovery method, nobody can get your values back, not
+                and your recovery code, nobody can get your values back, not
                 even whoever runs the server.
               </CardDescription>
             </CardHeader>
@@ -921,8 +921,9 @@ export const RecoveryArea = ({
               <CardDescription>
                 Only your devices can decrypt your values. Signing in with
                 GitHub doesn&apos;t, and neither the server nor anyone with its
-                database can. So if you lose every device and every recovery
-                method above, nobody can get your values back.
+                database can. So if you lose every device and your recovery
+                code, nobody can get your values back. A password or passkey
+                only works in a browser that&apos;s already set up.
               </CardDescription>
             </CardHeader>
           </Card>

@@ -29,7 +29,7 @@ const NEXT_STEPS = [
   },
   {
     title: "Unlock your values in this browser",
-    body: "Use your passkey, encryption password or recovery code, or approve this browser from another device. First time? You'll save a recovery code instead.",
+    body: "A new browser needs the recovery code you saved when you set up your account. First time? You'll save one now.",
   },
 ] as const;
 

@@ -987,7 +987,7 @@ export const addEncryptionPassword = (
       feedback.setMessage(
         replaced.length > 0
           ? "Your encryption password was changed. The old one no longer unlocks this account."
-          : "You can now unlock this account with the encryption password, next to your recovery code.",
+          : "You can now unlock this account with the encryption password in browsers that are already set up. Keep your recovery code: a new browser needs it.",
       );
     } catch (error) {
       feedback.setError(
@@ -1114,7 +1114,7 @@ export const addPasskeyPrf = (
         "add",
       );
       feedback.setMessage(
-        "You can now unlock this account with the passkey, next to your recovery code.",
+        "You can now unlock this account with the passkey in browsers that are already set up. Keep your recovery code: a new browser needs it.",
       );
     } catch (error) {
       feedback.setError(
