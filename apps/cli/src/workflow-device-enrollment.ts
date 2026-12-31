@@ -861,7 +861,24 @@ export const completeDeviceEnrollment = async (
       {},
       "profile_mismatch",
     );
-  const authorized = await loadAuthorizedDevice(options);
+  // A second enroll on this machine records a newer Device. The person may
+  // still have approved the earlier request, whose keys are here too.
+  const startedHere = await Promise.resolve()
+    .then(() =>
+      resolveDeviceStorage(options).load({
+        pin: options.profile.pin,
+        deviceId: uuidToBytes(artifact.initiatorDeviceId),
+      }),
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  const authorized = await loadAuthorizedDevice(
+    startedHere && !options.deviceId
+      ? { ...options, deviceId: artifact.initiatorDeviceId }
+      : options,
+  );
   if (
     artifact.userId.toLowerCase() !== authorized.userId.toLowerCase() ||
     artifact.initiatorDeviceId.toLowerCase() !==

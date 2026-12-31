@@ -240,4 +240,20 @@ describe.concurrent("enrolling this machine", () => {
     expect(back.value.deviceId).toBe(first.value.deviceId);
     expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
   });
+
+  test("an approved request completes after a newer one replaced it", async () => {
+    const server = createServer();
+    server.addDevice(ada);
+    await using machine = await createMachine(server);
+    await machine.run("login");
+    const earlier = machine.path("earlier-request.json");
+    const first = await machine.run("device", "enroll", "--output", earlier);
+    await machine.run("device", "enroll");
+    server.activate(String(first.value.deviceId));
+
+    const complete = await machine.run("device", "complete", "--from", earlier);
+    expect(complete.stderr).toBe("");
+    expect(complete.exitCode).toBe(0);
+    expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
+  });
 });
