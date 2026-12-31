@@ -165,14 +165,27 @@ export const parseDotenv = (source: string): readonly DotenvEntry[] => {
   return Object.freeze(entries);
 };
 
-// Single quotes are literal for sh and python-dotenv, but Bun's loader still
-// expands `$` inside them, so any value with `$` or a backtick takes the
-// double-quoted form the CLI writes: a `$` that starts a reference stays as
-// written, as does a `\$` before one, and every other `$`, every backtick
-// and every backslash is escaped, so Bun, sh and dotenv-expand read the
-// rest literally and the parser above reads the same Value back.
+// Whether every `$` in the Value starts a reference an expander resolves.
+// Anything else, such as `$(command)`, `$2b$` or a trailing `$`, is not
+// something an expander should see.
+const onlyReferences = (value: string): boolean => {
+  for (let index = value.indexOf("$"); index >= 0;) {
+    if (!startsReference(value, index)) return false;
+    index = value.indexOf("$", index + 1);
+  }
+  return true;
+};
+
+// Writes the text the CLI's pull writes. A Value with a `$` that is not a
+// reference is single-quoted, so sh, Node and dotenv read a password or a
+// bcrypt hash literally. Otherwise a Value with a `$`, a backtick, a line
+// break or a single quote is double-quoted: a `$` that starts a reference
+// stays as written, as does a `\$` before one, and every other `$`, every
+// backtick and every backslash is escaped, so the parser above reads the
+// same Value back.
 const serializeValue = (value: string): string => {
   if (!/['\n\r$`]/.test(value)) return `'${value}'`;
+  if (!/['\r]/.test(value) && !onlyReferences(value)) return `'${value}'`;
   let escaped = "";
   for (let index = 0; index < value.length; index += 1) {
     const ch = value.charAt(index);

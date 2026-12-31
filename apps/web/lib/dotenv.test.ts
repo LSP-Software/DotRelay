@@ -97,9 +97,21 @@ describe("browser dotenv writing", () => {
   });
 
   test("writes references for expanders and escapes every other $", () => {
+    expect(serializeDotenv([{ name: "A", value: "$HOME \\$PATH" }])).toBe(
+      'A="$HOME \\$PATH"\n',
+    );
+    expect(serializeDotenv([{ name: "A", value: "it's $HOME $5 $(id)" }])).toBe(
+      'A="it\'s $HOME \\$5 \\$(id)"\n',
+    );
+  });
+
+  test("single-quotes a password or hash whose $ is not a reference", () => {
     expect(
-      serializeDotenv([{ name: "A", value: "$HOME \\$PATH $5 $(id)" }]),
-    ).toBe('A="$HOME \\$PATH \\$5 \\$(id)"\n');
+      serializeDotenv([
+        { name: "HASH", value: "$2b$10$abcdefghijkl" },
+        { name: "PASSWORD", value: "pa$$w0rd" },
+      ]),
+    ).toBe("HASH='$2b$10$abcdefghijkl'\nPASSWORD='pa$$w0rd'\n");
   });
 
   test("single-quotes plain values and writes nothing for no entries", () => {
