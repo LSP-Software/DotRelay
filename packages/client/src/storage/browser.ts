@@ -32,6 +32,7 @@ export type BrowserDeviceStorage = Readonly<{
   readonly durable: boolean;
   save(bundle: DevicePrivateBundle): Promise<void>;
   load(scope: DeviceStorageScope): Promise<DevicePrivateBundle>;
+  /** Removes a Device's bundle together with its account trust pins. */
   remove(scope: DeviceStorageScope): Promise<void>;
   wipe(): Promise<void>;
   /**
@@ -384,6 +385,10 @@ export const createBrowserDeviceStorage = (
     },
     remove: async (scope) => {
       await recordStore.remove(scope);
+      await recordStore.remove({
+        pin: scope.pin,
+        deviceId: await accountTrustPinsSlot(scope.deviceId, runtime),
+      });
     },
     saveAccountTrustPins: async (deviceId, text) => {
       const slot = await accountTrustPinsSlot(deviceId, runtime);
