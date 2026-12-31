@@ -1196,6 +1196,29 @@ try {
   const approverSigningPublicKey = toHex(approver.ed25519PublicKey);
 
   const enrollmentPath = join(isolatedDirectory, "enrollment.json");
+  // A machine that is already an active Device keeps it: `begin` is refused
+  // instead of replacing it with one that still waits for approval.
+  const refusedBegin = await runBinary(
+    [
+      "device",
+      "begin",
+      "--profile",
+      "live",
+      "--output",
+      enrollmentPath,
+      "--no-input",
+      "--json",
+    ],
+    environment,
+  );
+  if (
+    refusedBegin.exitCode !== 4 ||
+    !refusedBegin.stderr.includes('"code":"state_conflict"') ||
+    state.enrollmentCount > 0
+  )
+    throw new Error("packaged CLI enrolled-machine begin contract failed");
+  // Without its Device record this installation is the new machine.
+  await rm(deviceMetadataPath(isolatedDirectory, pin));
   const begun = await runJson(
     [
       "device",

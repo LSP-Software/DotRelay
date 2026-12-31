@@ -1,4 +1,4 @@
-import { readFile, unlink } from "node:fs/promises";
+import { readdir, readFile, unlink } from "node:fs/promises";
 import {
   createDeviceBootstrap,
   createDeviceEnrollmentApproval,
@@ -117,14 +117,24 @@ const postBootstrap = async (
     const body = await responseJson(response).catch(() => undefined);
     const code =
       typeof body?.code === "string" ? body.code : "device_enrollment_failed";
-    throw new CliError(
+    throw new BootstrapRefusal(response.status, code);
+  }
+};
+
+class BootstrapRefusal extends CliError {
+  /** A 5xx answer can come after the server saved the Device. */
+  readonly final: boolean;
+
+  constructor(status: number, code: string) {
+    super(
       categoryForProblem(code),
       "The server refused to enroll this device.",
       {},
       code,
     );
+    this.final = status < 500;
   }
-};
+}
 
 type EnrollmentArtifact = Readonly<{
   readonly version: 1;
@@ -225,6 +235,78 @@ const readEnrollmentArtifact = async (
   });
 };
 
+// Device records this installation keeps besides the recorded Device. Each
+// sign-in to another account records its own Device here.
+const otherLocalDeviceIds = async (
+  options: WorkflowOptions,
+  recorded: string | null,
+): Promise<readonly string[]> => {
+  const names = await readdir(options.stateDirectory).catch((): string[] => []);
+  const prefix = `device-${options.profile.pin.serverProfileId}-`;
+  return names.flatMap((name) => {
+    if (!name.startsWith(prefix)) return [];
+    const hex = /^([0-9a-f]{32})\.json$/.exec(name.slice(prefix.length))?.[1];
+    if (!hex) return [];
+    const id = hex.replace(
+      /^(.{8})(.{4})(.{4})(.{4})(.{12})$/,
+      "$1-$2-$3-$4-$5",
+    );
+    return id === recorded?.toLowerCase() ? [] : [id];
+  });
+};
+
+// Whether this installation holds the keys of a Device that is active for
+// the signed-in account.
+const isUsableLocalDevice = async (
+  options: WorkflowOptions,
+  deviceId: string,
+): Promise<boolean> => {
+  // Every request here proves the Device, so a revoked one fails on the
+  // first of them.
+  const admin = createDeviceAdmin(options, deviceId);
+  try {
+    const session = await admin.get("/api/v1/session", [
+      "authenticated",
+      "user",
+    ]);
+    if (!isRecord(session.user))
+      throw new CliError(
+        "authentication",
+        "The server didn't say which user you're signed in as. Run dotrelay login to sign in again.",
+        {},
+        "session_invalid",
+      );
+    await verifyDeviceBundle(
+      options,
+      parseBoundary(
+        await admin.get("/api/v1/workspace/boundary", workspaceBoundaryFields),
+      ),
+      deviceId,
+      "This machine's device isn't active on this server. Run dotrelay device enroll or dotrelay device recover.",
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof CliError && error.code === "device_not_active")
+      return false;
+    throw error;
+  }
+};
+
+// The same, where missing or damaged keys only mean that Device can't be used.
+const hasUsableLocalDevice = (
+  options: WorkflowOptions,
+  deviceId: string,
+): Promise<boolean> =>
+  isUsableLocalDevice(options, deviceId).catch((error: unknown) => {
+    if (
+      error instanceof CliError &&
+      (error.code === "device_bundle_missing" ||
+        error.code === "device_bundle_invalid")
+    )
+      return false;
+    throw error;
+  });
+
 export const enrollFirstDevice = async (
   options: WorkflowOptions,
 ): Promise<
@@ -249,50 +331,30 @@ export const enrollFirstDevice = async (
     (await readDeviceId(
       deviceMetadataPath(options.stateDirectory, options.profile.pin),
     ));
-  if (localDeviceId) {
-    // This installation already holds a Device. Claim it only after the
-    // Server Profile confirms it is this session's active Device and the
-    // matching bundle loads from local storage.
-    try {
-      // Every request here proves the recorded Device, so a revoked one
-      // fails on the first of them; that must fall through to enrolling a
-      // replacement too, not stop with "enroll again".
-      const admin = createDeviceAdmin(options, localDeviceId);
-      const session = await admin.get("/api/v1/session", [
-        "authenticated",
-        "user",
-      ]);
-      if (!isRecord(session.user))
-        throw new CliError(
-          "authentication",
-          "The server didn't say which user you're signed in as. Run dotrelay login to sign in again.",
-          {},
-          "session_invalid",
-        );
-      const boundary = parseBoundary(
-        await admin.get("/api/v1/workspace/boundary", workspaceBoundaryFields),
-      );
-      await verifyDeviceBundle(
-        options,
-        boundary,
-        localDeviceId,
-        "This machine's device isn't active on this server. Run dotrelay device enroll or dotrelay device recover.",
-      );
-      return {
-        deviceId: localDeviceId,
-        active: true,
-        existing: true,
-        deviceName: describeCliClient().displayName,
-      };
-    } catch (error) {
-      // The recorded Device is not usable for this session: it was revoked
-      // or replaced, or the Server Profile reports a different Device.
-      // Never claim a remote Device; fall through and enroll this
-      // installation's own replacement Device.
-      if (!(error instanceof CliError && error.code === "device_not_active"))
-        throw error;
-    }
-  }
+  const metadataPath = deviceMetadataPath(
+    options.stateDirectory,
+    options.profile.pin,
+  );
+  const existingDevice = (deviceId: string) => ({
+    deviceId,
+    active: true,
+    existing: true,
+    deviceName: describeCliClient().displayName,
+  });
+  // This installation may already hold a Device. Claim it only after the
+  // Server Profile confirms it is this session's active Device and the
+  // matching bundle loads from local storage. One that was revoked or
+  // belongs to another account falls through to a replacement.
+  if (localDeviceId && (await isUsableLocalDevice(options, localDeviceId)))
+    return existingDevice(localDeviceId);
+  // Signing in to another account replaced the recorded Device, but this
+  // account's Device and its Account Master Key are still here.
+  if (!options.deviceId)
+    for (const candidate of await otherLocalDeviceIds(options, localDeviceId))
+      if (await hasUsableLocalDevice(options, candidate)) {
+        await writeDeviceId(metadataPath, options.profile.pin, candidate);
+        return existingDevice(candidate);
+      }
   const admin =
     options.admin ??
     createStrictJsonClient(options.profile.pin, options.credentials, {
@@ -314,6 +376,12 @@ export const enrollFirstDevice = async (
     pin: options.profile.pin,
     userId,
   });
+  // Saved before the request: if the server creates the Device but its reply
+  // is lost, the next run finds the keys. Without them the account would have
+  // an active Device nobody holds, and no way to add another.
+  const storage = resolveDeviceStorage(options);
+  await storage.save(bootstrap.bundle);
+  await writeDeviceId(metadataPath, options.profile.pin, bootstrap.deviceId);
   await postBootstrap(options, token, {
     operationId: crypto.randomUUID(),
     deviceId: bootstrap.deviceId,
@@ -323,14 +391,18 @@ export const enrollFirstDevice = async (
     ed25519PublicKey: bootstrap.ed25519PublicKey,
     keyId: bootstrap.keyId,
     certificate: bootstrap.certificate.canonicalBytes,
+  }).catch(async (error: unknown) => {
+    if (error instanceof BootstrapRefusal && error.final) {
+      if (localDeviceId && !options.deviceId)
+        await writeDeviceId(metadataPath, options.profile.pin, localDeviceId);
+      else await unlink(metadataPath).catch(() => undefined);
+      await storage.remove({
+        pin: options.profile.pin,
+        deviceId: uuidToBytes(bootstrap.deviceId),
+      });
+    }
+    throw error;
   });
-  const storage = resolveDeviceStorage(options);
-  await storage.save(bootstrap.bundle);
-  await writeDeviceId(
-    deviceMetadataPath(options.stateDirectory, options.profile.pin),
-    options.profile.pin,
-    bootstrap.deviceId,
-  );
   return {
     deviceId: bootstrap.deviceId,
     active: true,
@@ -359,9 +431,11 @@ export const enrollDevice = async (
     // has an active Device this installation joins through enrollment.
     if (!(error instanceof CliError) || error.code !== "state_conflict")
       throw error;
-    return beginDeviceEnrollment(options, output);
+    return startDeviceEnrollment(options, output);
   }
-  if (first.existing) return beginDeviceEnrollment(options, output);
+  // An installation that is already an active Device has nothing to enroll.
+  // Starting a request would replace its Device with one that waits for
+  // approval, and with no other Device, nothing could approve it.
   return {
     deviceId: first.deviceId,
     active: first.active,
@@ -472,6 +546,23 @@ const requestForApproval = async (
 };
 
 export const beginDeviceEnrollment = async (
+  options: WorkflowOptions,
+  output?: string,
+): ReturnType<typeof startDeviceEnrollment> => {
+  const recorded = await readDeviceId(
+    deviceMetadataPath(options.stateDirectory, options.profile.pin),
+  );
+  if (recorded && (await hasUsableLocalDevice(options, recorded)))
+    throw new CliError(
+      "conflict",
+      "This machine is already an active device on your account, so there's nothing to enroll. Run dotrelay device begin on the machine you want to add.",
+      {},
+      "state_conflict",
+    );
+  return startDeviceEnrollment(options, output);
+};
+
+const startDeviceEnrollment = async (
   options: WorkflowOptions,
   output?: string,
 ): Promise<
@@ -773,7 +864,42 @@ export const completeDeviceEnrollment = async (
       {},
       "profile_mismatch",
     );
-  const authorized = await loadAuthorizedDevice(options);
+  // A machine that has since got a working Device, for example with the
+  // recovery code, keeps it: the request's Device has no account key yet.
+  const recorded = options.deviceId
+    ? null
+    : await readDeviceId(
+        deviceMetadataPath(options.stateDirectory, options.profile.pin),
+      );
+  if (
+    recorded &&
+    recorded.toLowerCase() !== artifact.deviceId.toLowerCase() &&
+    (await hasUsableLocalDevice(options, recorded))
+  )
+    throw new CliError(
+      "conflict",
+      "This machine already works as another device on your account, so it doesn't need this request. Nothing was changed.",
+      {},
+      "state_conflict",
+    );
+  // A second enroll on this machine records a newer Device. The person may
+  // still have approved the earlier request, whose keys are here too.
+  const startedHere = await Promise.resolve()
+    .then(() =>
+      resolveDeviceStorage(options).load({
+        pin: options.profile.pin,
+        deviceId: uuidToBytes(artifact.initiatorDeviceId),
+      }),
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  const authorized = await loadAuthorizedDevice(
+    startedHere && !options.deviceId
+      ? { ...options, deviceId: artifact.initiatorDeviceId }
+      : options,
+  );
   if (
     artifact.userId.toLowerCase() !== authorized.userId.toLowerCase() ||
     artifact.initiatorDeviceId.toLowerCase() !==

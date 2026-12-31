@@ -653,8 +653,11 @@ export const rebindStatement = (
   invalid: boolean,
 ): string => {
   const nextIdentity = `${next.origin} (server id ${next.pin.serverProfileId})`;
-  const consequences =
-    "Your device keys are kept. For any environment whose history no longer verifies, the record of the last revision you trusted is reset.";
+  const consequences = `${
+    current && !invalid
+      ? `Your device keys are kept, but they only work with ${current.origin}.`
+      : "Your device keys are kept, but they only work with the address they were made for."
+  } To open your values at a new address, this machine needs your recovery code or another device that's already set up, so make sure you have one first. For any environment whose history no longer verifies, the record of the last revision you trusted is reset.`;
   if (invalid || !current)
     return `The saved server profile catalog is damaged and will be replaced. Trust ${name} at ${nextIdentity}. ${consequences}`;
   return `Trust ${name} at ${nextIdentity} instead of ${current.origin} (server id ${current.pin.serverProfileId}). ${consequences}`;

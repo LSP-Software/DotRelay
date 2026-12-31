@@ -192,3 +192,137 @@ test("repair proposes replacement when a refreshed boundary revokes the Device",
     globalThis.fetch = originalFetch;
   }
 });
+
+// Sets up a browser once per entry in `replies`, against a server that answers
+// each bootstrap with the next one. `previous` is the Device the browser
+// already remembers.
+const setUpBrowser = async (
+  replies: readonly (() => Response)[],
+  previous: string | null = null,
+) => {
+  const { createBrowserDeviceStorage, uuidToBytes } =
+    await import("@dotrelay/client");
+  const { e2eWorkspaceBoundary } = await import("./workspace-boundary");
+  const { browserDeviceIdKey } = await import("./browser-storage");
+  const { provisionBrowserDevice } = await import("./device-provisioning");
+  await import(
+    // @ts-expect-error The fake is a plain script without types.
+    "../../../packages/client/src/storage/fake-indexeddb.js"
+  );
+  const fake = (
+    globalThis as unknown as {
+      __dotrelayFakeIndexedDb: { install: () => void; uninstall: () => void };
+    }
+  ).__dotrelayFakeIndexedDb;
+  fake.install();
+  const pin = {
+    origin: "https://relay.example",
+    serverProfileId: crypto.randomUUID(),
+  };
+  const key = browserDeviceIdKey(pin.origin, pin.serverProfileId);
+  const entries = new Map(previous === null ? [] : [[key, previous]]);
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: (name: string) => entries.get(name) ?? null,
+        setItem: (name: string, value: string) => entries.set(name, value),
+        removeItem: (name: string) => entries.delete(name),
+      },
+    },
+  });
+  const initial = e2eWorkspaceBoundary("hosted");
+  const originalFetch = globalThis.fetch;
+  let created = "";
+  let message: unknown = null;
+  const requests = new Set<string>();
+  const stored: (string | undefined)[] = [];
+  const pending = new Map<string, never>();
+  const userId = crypto.randomUUID();
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    if (!String(url).endsWith("/devices/bootstrap")) return Response.json({});
+    const body = JSON.parse(String(init?.body)) as {
+      deviceId: string;
+      operationId: string;
+    };
+    created = body.deviceId;
+    requests.add(`${body.operationId} ${body.deviceId}`);
+    const reply = replies[stored.length];
+    if (!reply) throw new Error("unexpected request");
+    return reply();
+  }) as typeof fetch;
+  try {
+    while (stored.length < replies.length) {
+      await provisionBrowserDevice({
+        apiOrigin: pin.origin,
+        profileId: "hosted",
+        boundary: {
+          ...initial,
+          profile: { ...initial.profile, ...pin },
+          session: { ...initial.session, userId },
+        },
+        selectedProjectId: null,
+        selectedTeamId: null,
+        selectedTeamName: null,
+        selectedEnvironmentId: null,
+        environmentId: null,
+        pendingEnrollment: {
+          get: (name) => pending.get(name),
+          set: (name, value) => pending.set(name, value as never),
+          delete: (name) => pending.delete(name),
+        },
+        durableBrowserDevice: { add: () => {} },
+        onMessage: (next) => {
+          message = next;
+        },
+        onInProgress: () => {},
+        onCommit: () => {},
+        onOffline: () => {},
+      });
+      stored.push(entries.get(key));
+    }
+    const keysSaved = await createBrowserDeviceStorage(pin)
+      .load({ pin, deviceId: uuidToBytes(created) })
+      .then(
+        () => true,
+        () => false,
+      );
+    return { stored, created, requests: requests.size, keysSaved, message };
+  } finally {
+    globalThis.fetch = originalFetch;
+    Reflect.deleteProperty(globalThis, "window");
+    fake.uninstall();
+  }
+};
+
+const lostReply = (): Response => {
+  throw new TypeError("Failed to fetch");
+};
+
+test("a Device whose setup reply was lost can still be used after a reload", async () => {
+  const result = await setUpBrowser([lostReply]);
+  expect(result.message).toContain("couldn't reach the server");
+  expect(result.stored).toEqual([result.created]);
+  expect(result.keysSaved).toBe(true);
+});
+
+test("a lost setup reply keeps another account's Device, and the retry finishes", async () => {
+  const previous = crypto.randomUUID();
+  const result = await setUpBrowser(
+    [lostReply, () => Response.json({ idempotent: true })],
+    previous,
+  );
+  expect(result.stored).toEqual([previous, result.created]);
+  expect(result.requests).toBe(1);
+  expect(result.keysSaved).toBe(true);
+});
+
+test("a refused setup keeps the Device this browser remembered", async () => {
+  const previous = crypto.randomUUID();
+  const refused = () =>
+    Response.json({ code: "state_conflict" }, { status: 409 });
+  const result = await setUpBrowser([refused], previous);
+  expect(result.message).toContain("already set up on another device");
+  expect(result.stored).toEqual([previous]);
+  expect((await setUpBrowser([refused])).stored).toEqual([undefined]);
+});

@@ -38,6 +38,22 @@ export const writeStoredBrowserDeviceId = (
     throw new Error("browser local storage could not keep the Device id");
 };
 
+/**
+ * Forgets `deviceId`, unless another tab has stored a different one since.
+ */
+export const removeStoredBrowserDeviceId = (
+  origin: string,
+  serverProfileId: string,
+  deviceId: string,
+): void => {
+  if (readStoredBrowserDeviceId(origin, serverProfileId) !== deviceId) return;
+  try {
+    window.localStorage.removeItem(browserDeviceIdKey(origin, serverProfileId));
+  } catch {
+    // The id of a Device that was never created is as good as none.
+  }
+};
+
 export const probeBrowserLocalStorage = (): boolean => {
   if (typeof window === "undefined") return false;
   try {

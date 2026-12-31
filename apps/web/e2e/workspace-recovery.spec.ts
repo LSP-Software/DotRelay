@@ -1926,7 +1926,7 @@ test.describe("workspace recovery", () => {
       page
         .getByTestId("recovery-code-dialog")
         .getByRole("alert")
-        .filter({ hasText: "was not activated" }),
+        .filter({ hasText: "couldn't confirm whether the server" }),
     ).toBeVisible({ timeout: 30_000 });
     await codeDialog.getByTestId("recovery-code-saved").click();
     await expect(page.getByTestId("recovery-status")).toBeVisible({

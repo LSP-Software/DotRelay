@@ -4408,7 +4408,11 @@ describe("protected CLI workflows", () => {
     const requestPath = `${runDirectory}/.tmp-enrollment-request`;
     const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
     const admin: StrictJsonClient = {
-      get: runtime.admin.get,
+      // The machine that asks to join is not an active Device yet.
+      get: async (path, fields) =>
+        path === "/api/v1/workspace/boundary"
+          ? { ...boundary, device: { active: false } }
+          : runtime.admin.get(path, fields),
       post: async (path, body) => {
         posts.push({ path, body });
         if (path === "/api/v1/devices/enrollments")
@@ -4623,6 +4627,21 @@ describe("protected CLI workflows", () => {
     expect(new Uint8Array(stored as Uint8Array).length).toBe(32);
   });
 
+  test("device recover --no-input names only the channel that works", async () => {
+    const runtime = await setup();
+    const service = accountKeyService(runtime.admin);
+    const recover = await run(
+      ["device", "recover", "--profile", "relay", "--no-input", "--json"],
+      {
+        ...runtime,
+        admin: service.admin,
+        fetch: async () => Response.json({}),
+      },
+    );
+    expect(recover.exitCode).toBe(2);
+    expect(recover.stderr).toContain("leave out --no-input to pipe the code");
+  });
+
   test("device recover rejects a malformed Recovery Code", async () => {
     const runtime = await setup();
     const service = accountKeyService(runtime.admin);
@@ -4720,6 +4739,7 @@ describe("protected CLI workflows", () => {
             ? { ...boundary, device: { active: false } }
             : service.admin.get(path, fields),
       };
+      // A refused bootstrap may save the new Device's keys, but not leave them.
       let recoveryWrites = 0;
       const originalSave = runtime.deviceStorage.save;
       const result = await run(
@@ -4748,6 +4768,10 @@ describe("protected CLI workflows", () => {
             save: async (bundle) => {
               recoveryWrites++;
               await originalSave(bundle);
+            },
+            remove: async (scope) => {
+              recoveryWrites--;
+              await runtime.deviceStorage.remove(scope);
             },
           },
         },
@@ -5248,6 +5272,186 @@ describe("protected CLI workflows", () => {
     expect(
       await runtime.credentials.get(PENDING_RECOVERY_CODE_SERVICE, deviceId),
     ).toBeNull();
+  });
+
+  // A server that keeps rotations like the real one: a new code retires the
+  // old, and repeating an operation answers with its first result.
+  const rotatingService = (runtime: Awaited<ReturnType<typeof setup>>) => {
+    let active = "old";
+    let reachable = true;
+    let loseReply = false;
+    let dropAfterReply = false;
+    let commitLate = false;
+    let rotateDuringPost = false;
+    const seen = new Set<string>();
+    const admin: StrictJsonClient = {
+      get: async (path, fields) => {
+        if (path !== "/api/v1/account-keys/wrappers")
+          return runtime.admin.get(path, fields);
+        if (!reachable) throw new Error("offline");
+        return {
+          wrappers: [
+            { wrapperId: active, type: "recovery-code", object: "AA" },
+          ],
+        };
+      },
+      post: async (path, body, fields, options) => {
+        if (path !== "/api/v1/account-keys/wrappers")
+          return runtime.admin.post(path, body, fields, options);
+        if (commitLate) throw new Error("connection lost");
+        const idempotent = seen.has(String(body.operationId));
+        seen.add(String(body.operationId));
+        if (!idempotent) active = String(body.wrapperId);
+        if (rotateDuringPost) {
+          rotateDuringPost = false;
+          active = "rotated-elsewhere";
+          return { wrapperId: body.wrapperId, idempotent: true };
+        }
+        if (loseReply) {
+          loseReply = false;
+          if (dropAfterReply) reachable = false;
+          throw new Error("lost response");
+        }
+        return { wrapperId: body.wrapperId, idempotent };
+      },
+    };
+    return {
+      backup: async () => {
+        const result = await run(
+          ["device", "backup", "--profile", "relay", "--no-input", "--json"],
+          { ...runtime, admin, fetch: async () => Response.json({}) },
+        );
+        return {
+          ...result,
+          report: JSON.parse(result.stdout || result.stderr) as Record<
+            string,
+            unknown
+          >,
+        };
+      },
+      active: () => active,
+      loseReply: () => {
+        loseReply = true;
+      },
+      // The server handles the next post, then nothing gets through.
+      dropConnection: () => {
+        loseReply = true;
+        dropAfterReply = true;
+      },
+      // The connection drops while the server is still working on the post.
+      commitLate: () => {
+        commitLate = true;
+      },
+      reconnect: () => {
+        reachable = true;
+        dropAfterReply = false;
+      },
+      rotateElsewhere: () => {
+        active = "rotated-elsewhere";
+      },
+      // The next post reaches the server twice, and another device makes a
+      // newer code before the repeat is answered.
+      rotateDuringPost: () => {
+        rotateDuringPost = true;
+      },
+    };
+  };
+
+  test("device backup shows the new code when only the reply was lost", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.loseReply();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(0);
+    expect(report.recoveryCode).toBeString();
+    expect(report.wrapperId).toBe(service.active());
+  });
+
+  test("device backup doesn't vouch for the old code when it can't check", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.dropConnection();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).not.toBe(0);
+    expect(service.active()).not.toBe("old");
+    expect(String(report.detail)).not.toContain("still works");
+    expect(String(report.detail)).toContain("dotrelay device backup");
+  });
+
+  test("device backup doesn't vouch for the old code while the server may still switch", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.commitLate();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).not.toBe(0);
+    expect(service.active()).toBe("old");
+    expect(String(report.detail)).not.toContain("still works");
+    expect(String(report.detail)).toContain("dotrelay device backup");
+  });
+
+  test("device backup never shows a code another device replaced", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.dropConnection();
+    await service.backup();
+    service.reconnect();
+    service.rotateElsewhere();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(0);
+    expect(report.wrapperId).toBe(service.active());
+  });
+
+  test("device backup stops when another device replaces the code as it is saved", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.rotateDuringPost();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).toBe(4);
+    expect(report.recoveryCode).toBeUndefined();
+    expect(report.code).toBe("recovery_code_replaced");
+    const again = await service.backup();
+    expect(again.exitCode).toBe(0);
+    expect(again.report.wrapperId).toBe(service.active());
+  });
+
+  test("device setup never shows a code another device replaced as it was saved", async () => {
+    const runtime = await setup();
+    const service = accountKeyService(runtime.admin);
+    const result = await run(
+      ["device", "setup", "--profile", "relay", "--no-input", "--json"],
+      {
+        ...runtime,
+        admin: {
+          ...service.admin,
+          post: async (path, body, fields, options) => {
+            const answer = await service.admin.post(
+              path,
+              body,
+              fields,
+              options,
+            );
+            return path === "/api/v1/account-keys/wrappers"
+              ? { ...answer, idempotent: true }
+              : answer;
+          },
+        },
+        fetch: async () => Response.json({}),
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout) as Record<string, unknown>;
+    expect(report.recoveryCode).toBeUndefined();
+    expect(String(report.message)).toContain("newer recovery code");
   });
 
   test("device setup does not publish when the local key cannot be saved", async () => {
@@ -7227,6 +7431,91 @@ describe("pull after Project epoch rotations", () => {
       expect(JSON.parse(stale.result.stderr)).toMatchObject({
         code: "account_fingerprint_mismatch",
       });
+    });
+
+    test("a new Member can confirm the teammate whose Project key they were sent", async () => {
+      const project = await rotatedProject();
+      // Shared by the teammate for this Device; no envelope of their own yet.
+      const grant = await createProjectEpochGrantBootstrap({
+        serverProfileId: profile.pin.serverProfileId,
+        teamId: ids.team,
+        projectId: ids.project,
+        projectEpoch: 3,
+        senderDeviceId: project.authorDeviceId,
+        recipientDeviceId: ids.device,
+        recipientX25519PublicKey: project.bootstrap.x25519PublicKey,
+        recipientEncryptionPublicKey:
+          project.bootstrap.keyMaterial.encryptionPublicKey!,
+        signingPrivateKey: project.author.privateKey,
+        plaintextKey: project.epochKeys.get(3)!,
+      });
+      const runtime = await setup({
+        bootstrap: project.bootstrap,
+        grantsReady: true,
+        epochGrant: Buffer.from(grant.canonicalBytes).toString("base64"),
+        signingTrustDevices: [
+          {
+            deviceId: project.authorDeviceId,
+            userId: project.authorUserId,
+            signingPublicKey: project.authorKeyHex,
+            deviceActiveFromMs: 0,
+            deviceActiveUntilMs: null,
+            memberSinceMs: 0,
+            memberUntilMs: null,
+          },
+        ],
+        revisions: project.revisions,
+      });
+      let accountRosters: Record<string, string> = {};
+      const as = async (...args: string[]) => {
+        const { result, postedRosters } = await pullWith(project, {
+          links: project.links,
+          listedEpochs: [],
+          runtime,
+          accountRosters,
+          ...(args.length > 0
+            ? { args: [...args, "--profile", "relay", "--no-input", "--json"] }
+            : {}),
+        });
+        for (const roster of postedRosters)
+          accountRosters = { [ids.user]: String(roster.object) };
+        return result;
+      };
+      const trust = (...flags: string[]) =>
+        as("team", "trust", project.authorUserId, ...flags);
+
+      const refused = await as();
+      expect(refused.exitCode).toBe(5);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("dotrelay team trust <user-id>");
+
+      const members = await as("team", "members", "--fingerprints");
+      expect(members.exitCode).toBe(0);
+      const author = (
+        JSON.parse(members.stdout) as {
+          members: {
+            userId: string;
+            confirmed: boolean;
+            fingerprint: string;
+          }[];
+        }
+      ).members.find((member) => member.userId === project.authorUserId);
+      expect(author?.confirmed).toBe(false);
+
+      // Nothing but a compared fingerprint confirms them.
+      expect((await trust("--force")).stderr).toContain(
+        "account_fingerprint_required",
+      );
+      expect((await trust("--fingerprint", "0".repeat(40))).stderr).toContain(
+        "account_fingerprint_mismatch",
+      );
+      expect((await as()).exitCode).toBe(5);
+
+      const trusted = await trust("--fingerprint", author?.fingerprint ?? "");
+      expect(trusted.exitCode).toBe(0);
+      const pulled = await as();
+      expect(pulled.exitCode).toBe(0);
+      expect(pulled.stdout).toContain("LOG_LEVEL='epoch-three'");
     });
 
     test("a teammate's injected Device cannot sign Revisions the client accepts", async () => {

@@ -17,6 +17,7 @@ import {
   openAccountKeyEnvelope,
   openOwnedUserValueKey,
   openProjectEpochGrant,
+  ProjectEpochGrantVerificationError,
   openProjectEpochKeyChain,
   type PublicationContext,
   parseAccountKeyEnvelope,
@@ -549,16 +550,39 @@ export const loadWorkflowSession = async (
     );
     epochEnvelopePublished = true;
   } else if (epochKey === undefined && boundary.epochGrant) {
-    epochKey = await openProjectEpochGrant(
-      fromBase64(boundary.epochGrant, "project epoch grant"),
-      keys.encryptionPrivateKey,
-      projectGrantVerification(
-        boundary,
-        deviceId,
-        options.profile.pin.serverProfileId,
-        await exportSigningPublicKey(deviceSigningPublicKey),
-      ),
-    );
+    try {
+      epochKey = await openProjectEpochGrant(
+        fromBase64(boundary.epochGrant, "project epoch grant"),
+        keys.encryptionPrivateKey,
+        projectGrantVerification(
+          boundary,
+          deviceId,
+          options.profile.pin.serverProfileId,
+          await exportSigningPublicKey(deviceSigningPublicKey),
+        ),
+      );
+    } catch (error) {
+      // A new member's first key comes from a teammate they haven't confirmed
+      // yet. The key stays unopened, but the commands that show and confirm
+      // that teammate's fingerprint must still run.
+      const unconfirmed = [...accountTrust.resolution.users.values()].some(
+        (user) =>
+          user.userId !== boundary.session.userId &&
+          !(user.status === "verified" && user.confirmed),
+      );
+      if (!(error instanceof ProjectEpochGrantVerificationError && unconfirmed))
+        throw error;
+      if (
+        parsed.command !== "team" ||
+        (parsed.subcommand !== "members" && parsed.subcommand !== "trust")
+      )
+        throw new CliError(
+          "crypto",
+          "the project key this device was sent is signed by someone whose account you haven't confirmed, so it wasn't used. Run dotrelay team members --fingerprints and compare the sender's fingerprint with them over another channel. Then run dotrelay team trust <user-id> and try again.",
+          {},
+          "trust_failed",
+        );
+    }
   } else if (
     epochKey === undefined &&
     accountMasterKey === null &&

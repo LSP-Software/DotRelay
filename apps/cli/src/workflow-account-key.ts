@@ -227,8 +227,8 @@ export const clearPresentedRecoveryCode = async (
 const publishRecoveryWrapper = async (
   admin: StrictJsonClient,
   pending: PendingRecoveryCode,
-): Promise<void> => {
-  await admin.post(
+): Promise<"published" | "replaced"> => {
+  const result = await admin.post(
     "/api/v1/account-keys/wrappers",
     {
       operationId: pending.operationId,
@@ -243,6 +243,41 @@ const publishRecoveryWrapper = async (
     ["wrapperId", "idempotent"],
     { idempotencyKey: pending.operationId },
   );
+  if (result.idempotent !== true) return "published";
+  // The server had this code already. Another device may have replaced it
+  // since, and then showing it would hand the person a code that opens
+  // nothing.
+  return (await isActiveCode(admin, pending)) ? "published" : "replaced";
+};
+
+const isActiveCode = async (
+  admin: StrictJsonClient,
+  pending: PendingRecoveryCode,
+): Promise<boolean> =>
+  (await fetchActiveWrappers(admin)).some(
+    (wrapper) => wrapper.wrapperId === pending.wrapperId,
+  );
+
+// A rotation retires the old code on the server, so a lost reply must never
+// be reported as "the old code still works" without asking the server.
+const publishRotatedCode = async (
+  admin: StrictJsonClient,
+  pending: PendingRecoveryCode,
+): Promise<"published" | "replaced"> => {
+  try {
+    return await publishRecoveryWrapper(admin, pending);
+  } catch {
+    if (await isActiveCode(admin, pending).catch(() => false))
+      return "published";
+    // A code that isn't active yet may still become so: the server can
+    // commit the request after the connection is gone.
+    throw new CliError(
+      "transient",
+      "Couldn't confirm whether the new recovery code reached the server. If it did, your old recovery code no longer works, so don't rely on it. Run dotrelay device backup again to get the new code.",
+      {},
+      "recovery_code_not_published",
+    );
+  }
 };
 
 const pendingFromWrapper = async (
@@ -296,25 +331,21 @@ export const createRecoveryCodeBackup = async (
       "account_key_setup_pending",
     );
   if (pending?.purpose === "rotation") {
-    if (!wrappers.some((wrapper) => wrapper.wrapperId === pending.wrapperId)) {
-      try {
-        await publishRecoveryWrapper(authorized.admin, pending);
-      } catch {
-        throw new CliError(
-          "transient",
-          "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code.",
-          {},
-          "recovery_code_not_published",
-        );
-      }
+    const outcome = wrappers.some(
+      (wrapper) => wrapper.wrapperId === pending.wrapperId,
+    )
+      ? "published"
+      : await publishRotatedCode(authorized.admin, pending);
+    if (outcome === "published") {
+      markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
+      return {
+        recoveryCode: pending.recoveryCode,
+        wrapperId: pending.wrapperId,
+        message:
+          "Your new recovery code is active and the old one no longer works. This code is shown only once, so store it somewhere safe.",
+      };
     }
-    markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
-    return {
-      recoveryCode: pending.recoveryCode,
-      wrapperId: pending.wrapperId,
-      message:
-        "Your new recovery code is active and the old one no longer works. This code is shown only once, so store it somewhere safe.",
-    };
+    await clearPresentedRecoveryCode(options, authorized.deviceId);
   }
   const recoveryCode = generateRecoveryCode();
   const wrapper = await createAccountKeyWrapper({
@@ -335,14 +366,13 @@ export const createRecoveryCodeBackup = async (
     "rotate",
   );
   await writePendingRecoveryCode(options, authorized.deviceId, next);
-  try {
-    await publishRecoveryWrapper(authorized.admin, next);
-  } catch {
+  if ((await publishRotatedCode(authorized.admin, next)) === "replaced") {
+    await clearPresentedRecoveryCode(options, authorized.deviceId);
     throw new CliError(
-      "transient",
-      "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code.",
+      "conflict",
+      "Another device made a newer recovery code while this one was being saved, so this one won't work. Run dotrelay device backup again to get a new code.",
       {},
-      "recovery_code_not_published",
+      "recovery_code_replaced",
     );
   }
   markRecoveryCodeReadyToDisplay(options, authorized.deviceId);
@@ -413,7 +443,7 @@ export const readRecoveryCode = async (
   if (options.noInput)
     throw new CliError(
       "invocation",
-      "With --no-input, the CLI can't ask for your recovery code. Pass --recovery-code-file <path>, or pipe the code on stdin.",
+      "With --no-input, the CLI can't ask for your recovery code. Pass --recovery-code-file <path>, or leave out --no-input to pipe the code on stdin.",
       {},
       "recovery_code_required",
     );
@@ -434,6 +464,15 @@ const recoveryCodeRefused = (options: WorkflowOptions): string =>
   `That recovery code didn't open your account key on ${options.profile.pin.origin}. Check the code and try again. If you saved the code on another server, switch to it first with dotrelay setup <address>.`;
 
 export const recoverAccountKey = async (
+  options: WorkflowOptions,
+  input: Parameters<typeof openAccountKey>[1],
+): ReturnType<typeof openAccountKey> => {
+  const result = await openAccountKey(options, input);
+  await joinOwnRoster(options);
+  return result;
+};
+
+const openAccountKey = async (
   options: WorkflowOptions,
   input: Readonly<{
     readonly recoveryCodeFile?: string;
@@ -786,7 +825,57 @@ export const recoverAccountKey = async (
 // staging TTL.
 export const accountKeyTransferValidityMs = 5 * 60 * 1000;
 
+// Lists this Device in the account's signed roster once it holds the account
+// key. A teammate can share Project keys only with rostered Devices, and the
+// roster is otherwise published only when an Environment opens, which a new
+// member can't do before keys are shared. It reads only the User's own
+// entries, so teammates are still first seen, and announced, by a session.
+const joinOwnRoster = async (options: WorkflowOptions): Promise<void> => {
+  try {
+    const authorized = await loadAuthorizedDevice(options);
+    const { boundary, userId, deviceId, keys } = authorized;
+    const accountMasterKey = await loadAccountMasterKey(options, deviceId);
+    if (!accountMasterKey) return;
+    await establishAccountTrust({
+      options,
+      boundary: {
+        ...boundary,
+        accountRosters: new Map(
+          [...boundary.accountRosters].filter(([id]) => id === userId),
+        ),
+        signingTrustDevices: boundary.signingTrustDevices.filter(
+          (device) => device.userId === userId,
+        ),
+      },
+      userId,
+      deviceId,
+      accountMasterKey,
+      encryptionPublicKey: await rawPublicKey(
+        keys.encryptionPublicKey as CryptoKey,
+      ),
+      signingPublicKey: await rawPublicKey(keys.signingPublicKey as CryptoKey),
+    });
+  } catch {
+    // The account key is already saved. The next session publishes the
+    // roster, and reports one that doesn't verify.
+  }
+};
+
 export const setupDeviceAccountKey = async (
+  options: WorkflowOptions,
+): ReturnType<typeof establishAccountKey> => {
+  const result = await establishAccountKey(options);
+  await joinOwnRoster(options);
+  return result;
+};
+
+const newerRecoveryCodeExists = (deviceId: string) => ({
+  deviceId,
+  message:
+    "This device holds your account key, and your account has a newer recovery code. Nothing to set up. If you didn't save that code, run dotrelay device backup to make a new one.",
+});
+
+const establishAccountKey = async (
   options: WorkflowOptions,
 ): Promise<
   Readonly<{
@@ -813,7 +902,13 @@ export const setupDeviceAccountKey = async (
       );
     if (!wrappers.some((wrapper) => wrapper.wrapperId === pending.wrapperId)) {
       try {
-        await publishRecoveryWrapper(authorized.admin, pending);
+        if (
+          (await publishRecoveryWrapper(authorized.admin, pending)) ===
+          "replaced"
+        ) {
+          await clearPresentedRecoveryCode(options, authorized.deviceId);
+          return newerRecoveryCodeExists(authorized.deviceId);
+        }
       } catch (error) {
         if (error instanceof CliError && error.code === "state_conflict") {
           await storage.clearAccountKey(scope);
@@ -877,7 +972,10 @@ export const setupDeviceAccountKey = async (
   );
   await writePendingRecoveryCode(options, authorized.deviceId, next);
   try {
-    await publishRecoveryWrapper(authorized.admin, next);
+    if ((await publishRecoveryWrapper(authorized.admin, next)) === "replaced") {
+      await clearPresentedRecoveryCode(options, authorized.deviceId);
+      return newerRecoveryCodeExists(authorized.deviceId);
+    }
   } catch (error) {
     if (error instanceof CliError && error.code === "state_conflict") {
       await storage.clearAccountKey(scope);

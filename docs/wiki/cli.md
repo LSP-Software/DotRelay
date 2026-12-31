@@ -210,8 +210,9 @@ worktree context into the state directory before replacing it, and it never dele
 keys or trusted Revision history. `--no-input` requires `--force`.
 
 `dotrelay profile rebind <name> <origin>` re-pins a saved profile after its origin or server
-identity moves. The approval names the previous and next origin and server profile id, keeps
-Device keys, and resets trusted Revision continuity (saved heads and publication baselines) only
+identity moves. The approval names the previous and next origin and server profile id. Device
+keys are kept, but they are bound to the old origin: at the new one, this machine needs the
+Recovery Code or another enrolled Device. The rebind resets trusted Revision continuity (saved heads and publication baselines) only
 for Environments whose saved head was verified against that profile's previous server profile id.
 Saved heads of other profiles, and older saved heads that do not record a server profile id, are
 kept. `--no-input` requires `--force`.
@@ -354,7 +355,9 @@ fingerprint. `team trust <user-id>` confirms a Member seen for the first time, o
 whose identity changed, after you compare fingerprints. `--fingerprint <fingerprint>` passes the
 fingerprint you compared; the command confirms only when it matches, and with `--no-input` it is
 required: `--force` alone never confirms an identity. For a Member already confirmed, a passed
-fingerprint is still compared, so a script that pins one fails when it no longer matches. Until a changed identity is re-trusted, the
+fingerprint is still compared, so a script that pins one fails when it no longer matches. Both
+commands run while the only Project key this Device has comes from a Member it hasn't confirmed; every
+other command refuses that key and names them. Until a changed identity is re-trusted, the
 CLI does not accept that Member's Devices. Every protected command also verifies this account's own roster and
 publishes a new one when this Device holds the AMK and is not listed yet; a first roster lists only
 this Device. Each installation also pins the highest epoch and the key it accepted for each
@@ -398,7 +401,8 @@ or admin chooses **Share project keys** for the Member in the web app's Members 
 the Team. A login is matched case-insensitively against the login each Member last signed in
 with, as the membership list reports it; when none or several match, the service resolves the
 login to a GitHub user id instead. The match only picks the Member: keys go to that Member's User
-id and signed roster. The command reads the service's provisioning plan for that Membership, opens each
+id and signed roster. A Device joins its account's roster when `device setup` or `device recover`
+gives it the account key, so a new Member can be shared with before opening a Project. The command reads the service's provisioning plan for that Membership, opens each
 Project's current key, seals it only to Devices in the Member's signed Device roster, and posts
 the signed activation; `--no-input` requires `--force`. The question names the Member's account
 fingerprint, and sharing confirms it; with `--no-input`, a Member not confirmed yet also needs
@@ -618,7 +622,10 @@ and self-starts the enrollment, and one of the User's existing Devices (which ma
 one) approves it. A browser has no way to hand its request to another Device, so it doesn't
 enroll: it unlocks with the account's recovery code, which creates its Device.
 `device enroll` bootstraps the first Device, or self-starts that enrollment when the User
-already has one; the explicit form is `device begin --output <request>`. Move the signed
+already has one; the explicit form is `device begin --output <request>`. On a machine that is
+already an active Device of the signed-in User, `device enroll` changes nothing and `device begin`
+is refused, so neither replaces a working Device. A machine that signs in to several accounts
+keeps each account's Device and finds it again after switching back. Move the signed
 request artifact to an existing authorized installation and run `device approve --from
 <request>`, which activates the new Device. Return the request artifact to the new
 installation and run `device complete --from <request>`.

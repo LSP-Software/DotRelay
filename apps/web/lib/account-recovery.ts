@@ -511,6 +511,9 @@ export type RecoveryCeremony = {
   readonly envelopeProjectId: string | null;
   readonly envelopeProjectEpoch: number | null;
   wrapperCommitted: boolean;
+  // The publish was sent and nobody has confirmed whether the server kept
+  // it, so this code may already be the account's only working one.
+  wrapperUnconfirmed?: boolean;
   envelopeCommitted: boolean;
 };
 
@@ -733,6 +736,45 @@ export const rotateRecoveryCode = (
   })();
 };
 
+// Whether the service answered that it won't do this. A lost connection, a
+// server error, or a reply without a problem code doesn't say so.
+const isExplicitRefusal = (error: unknown): boolean =>
+  error instanceof AccountKeyRequestError &&
+  error.code !== null &&
+  error.code !== "service_unavailable";
+
+// Publish the ceremony's wrapper. A failed request doesn't prove the server
+// did nothing: the reply may have been lost, and the server may still be
+// working on it after the code is missing from the list. Only a refusal
+// settles it, and only when no earlier attempt is still unanswered.
+const publishCeremonyWrapper = async (
+  actor: AccountKeyActor,
+  ceremony: RecoveryCeremony,
+  identityGeneration: string,
+): Promise<void> => {
+  const unanswered = ceremony.wrapperUnconfirmed === true;
+  ceremony.wrapperUnconfirmed = true;
+  try {
+    await publishAccountKeyWrapper(
+      actor,
+      ceremony.wrapperOperationId,
+      ceremony.wrapper,
+      identityGeneration,
+      ceremony.purpose === "setup" ? "establish" : "rotate",
+    );
+  } catch (error) {
+    if (!unanswered && isExplicitRefusal(error)) {
+      ceremony.wrapperUnconfirmed = false;
+      throw error;
+    }
+    const listed = await fetchAccountKeyWrappers(actor).catch(() => null);
+    const ownWrapperId = bytesToHex(ceremony.wrapper.wrapperId);
+    if (!listed?.some((entry) => entry.wrapperId === ownWrapperId)) throw error;
+  }
+  ceremony.wrapperUnconfirmed = false;
+  ceremony.wrapperCommitted = true;
+};
+
 // Publish the ceremony the user just confirmed. A failed or lost response
 // leaves the ceremony in place, so the next confirmation retries the same
 // wrapper and the same project-key envelope.
@@ -770,6 +812,15 @@ export const commitPresentedRecoveryCode = (
         active.wrapperId !== ceremony.replacesWrapperId &&
         active.wrapperId !== ownWrapperId
       ) {
+        // The unanswered attempt may have been replaced, or may still
+        // replace the other tab's code.
+        if (ceremony.wrapperUnconfirmed) {
+          feedback.setError(
+            "Another tab replaced the recovery code, and we couldn't confirm what happened to this one. Keep both codes, then reload this page.",
+          );
+          presentCeremony(holder, feedback);
+          return;
+        }
         holder.current = null;
         feedback.setCode(null, null);
         feedback.setError(
@@ -778,16 +829,12 @@ export const commitPresentedRecoveryCode = (
         return;
       }
       const bundle = await loadRecoveryBundle(inputs);
-      if (!ceremony.wrapperCommitted) {
-        await publishAccountKeyWrapper(
+      if (!ceremony.wrapperCommitted)
+        await publishCeremonyWrapper(
           actor,
-          ceremony.wrapperOperationId,
-          ceremony.wrapper,
+          ceremony,
           String(bundle.userIdentityGeneration),
-          ceremony.purpose === "setup" ? "establish" : "rotate",
         );
-        ceremony.wrapperCommitted = true;
-      }
       if (
         ceremony.envelope &&
         ceremony.envelopeOperationId &&
@@ -820,6 +867,7 @@ export const commitPresentedRecoveryCode = (
       if (
         ceremony.purpose === "setup" &&
         !ceremony.wrapperCommitted &&
+        !ceremony.wrapperUnconfirmed &&
         error instanceof AccountKeyRequestError &&
         error.code === "state_conflict"
       ) {
@@ -833,6 +881,15 @@ export const commitPresentedRecoveryCode = (
         return;
       }
       const published = ceremony.wrapperCommitted;
+      if (ceremony.wrapperUnconfirmed) {
+        feedback.setError(
+          ceremony.purpose === "rotation"
+            ? "We couldn't confirm whether the server switched to this code. Keep both this code and your previous one, then confirm again."
+            : "We couldn't confirm whether the server activated this code. Keep it, then confirm again.",
+        );
+        presentCeremony(holder, feedback);
+        return;
+      }
       feedback.setError(
         published
           ? "The recovery code is active, but the project key was not stored. Confirm the saved code again to retry that same key."
@@ -857,6 +914,13 @@ export const discardPresentedRecoveryCode = (
   holder: RecoveryCeremonyHolder,
   feedback: AccountRecoveryFeedback,
 ): void => {
+  if (holder.current?.wrapperUnconfirmed) {
+    feedback.setError(
+      "This code may already be the only one that works. Keep it, then confirm again to find out.",
+    );
+    presentCeremony(holder, feedback);
+    return;
+  }
   if (holder.current?.wrapperCommitted) {
     feedback.setError(
       "The recovery code is already active. Confirm again to finish storing the project key.",
@@ -906,6 +970,7 @@ export const addEncryptionPassword = (
     feedback.setBusy(true);
     feedback.setError(null);
     feedback.setMessage(null);
+    let added = false;
     try {
       const profile = boundary.profile;
       const device = boundary.device;
@@ -930,6 +995,7 @@ export const addEncryptionPassword = (
         String(bundle.userIdentityGeneration),
         "add",
       );
+      added = true;
       for (const wrapper of replaced)
         await revokeAccountKeyWrapper(
           actor,
@@ -941,11 +1007,16 @@ export const addEncryptionPassword = (
       feedback.setMessage(
         replaced.length > 0
           ? "Your encryption password was changed. The old one no longer unlocks this account."
-          : "You can now unlock this account with the encryption password, next to your recovery code.",
+          : "You can now unlock this account with the encryption password in browsers that are already set up. Keep your recovery code: a new browser needs it.",
       );
     } catch (error) {
       feedback.setError(
-        recoveryErrorMessage(error, "The password wasn't added. Try again."),
+        added
+          ? "Your new password was added, but the old one may still work. Change the password again to retire it."
+          : recoveryErrorMessage(
+              error,
+              "The password wasn't added. Try again.",
+            ),
       );
     } finally {
       feedback.setBusy(false);
@@ -1068,7 +1139,7 @@ export const addPasskeyPrf = (
         "add",
       );
       feedback.setMessage(
-        "You can now unlock this account with the passkey, next to your recovery code.",
+        "You can now unlock this account with the passkey in browsers that are already set up. Keep your recovery code: a new browser needs it.",
       );
     } catch (error) {
       feedback.setError(
