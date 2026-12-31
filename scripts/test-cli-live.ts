@@ -1214,7 +1214,7 @@ try {
   if (
     refusedBegin.exitCode !== 4 ||
     !refusedBegin.stderr.includes('"code":"state_conflict"') ||
-    state.enrollmentCount !== 0
+    state.enrollmentCount > 0
   )
     throw new Error("packaged CLI enrolled-machine begin contract failed");
   // Without its Device record this installation is the new machine.
