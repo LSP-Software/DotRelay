@@ -736,15 +736,23 @@ export const rotateRecoveryCode = (
   })();
 };
 
+// Whether the service answered that it won't do this. A lost connection, a
+// server error, or a reply without a problem code doesn't say so.
+const isExplicitRefusal = (error: unknown): boolean =>
+  error instanceof AccountKeyRequestError &&
+  error.code !== null &&
+  error.code !== "service_unavailable";
+
 // Publish the ceremony's wrapper. A failed request doesn't prove the server
-// did nothing: the reply may have been lost after the code became active and
-// the previous one was retired, so the server is asked before anything is
-// claimed about either code.
+// did nothing: the reply may have been lost, and the server may still be
+// working on it after the code is missing from the list. Only a refusal
+// settles it, and only when no earlier attempt is still unanswered.
 const publishCeremonyWrapper = async (
   actor: AccountKeyActor,
   ceremony: RecoveryCeremony,
   identityGeneration: string,
 ): Promise<void> => {
+  const unanswered = ceremony.wrapperUnconfirmed === true;
   ceremony.wrapperUnconfirmed = true;
   try {
     await publishAccountKeyWrapper(
@@ -755,13 +763,13 @@ const publishCeremonyWrapper = async (
       ceremony.purpose === "setup" ? "establish" : "rotate",
     );
   } catch (error) {
-    const listed = await fetchAccountKeyWrappers(actor).catch(() => null);
-    if (listed === null) throw error;
-    const ownWrapperId = bytesToHex(ceremony.wrapper.wrapperId);
-    if (!listed.some((entry) => entry.wrapperId === ownWrapperId)) {
+    if (!unanswered && isExplicitRefusal(error)) {
       ceremony.wrapperUnconfirmed = false;
       throw error;
     }
+    const listed = await fetchAccountKeyWrappers(actor).catch(() => null);
+    const ownWrapperId = bytesToHex(ceremony.wrapper.wrapperId);
+    if (!listed?.some((entry) => entry.wrapperId === ownWrapperId)) throw error;
   }
   ceremony.wrapperUnconfirmed = false;
   ceremony.wrapperCommitted = true;
@@ -804,6 +812,15 @@ export const commitPresentedRecoveryCode = (
         active.wrapperId !== ceremony.replacesWrapperId &&
         active.wrapperId !== ownWrapperId
       ) {
+        // The unanswered attempt may have been replaced, or may still
+        // replace the other tab's code.
+        if (ceremony.wrapperUnconfirmed) {
+          feedback.setError(
+            "Another tab replaced the recovery code, and we couldn't confirm what happened to this one. Keep both codes, then reload this page.",
+          );
+          presentCeremony(holder, feedback);
+          return;
+        }
         holder.current = null;
         feedback.setCode(null, null);
         feedback.setError(
@@ -850,6 +867,7 @@ export const commitPresentedRecoveryCode = (
       if (
         ceremony.purpose === "setup" &&
         !ceremony.wrapperCommitted &&
+        !ceremony.wrapperUnconfirmed &&
         error instanceof AccountKeyRequestError &&
         error.code === "state_conflict"
       ) {
