@@ -3205,20 +3205,22 @@ integrationDescribe("PostgreSQL persistence integration", () => {
           expiresAt: new Date(now.getTime() + offsetMs),
         });
       expect(await remaining()).toBe(4);
-      expect(
-        (await logs.expire(application, now, { batchSize: 2 })).count,
-      ).toBe(3);
-      expect(await remaining()).toBe(1);
 
-      // Expiry opens no read path: the setting shows expired rows only, and
-      // without it the application role sees nothing.
+      // Expiry opens no read path: without its setting the application role
+      // sees nothing, and with it only the rows that have expired.
       expect(await application.securityRequestLog.count()).toBe(0);
       expect(
         await application.$transaction(async (transaction) => {
           await transaction.$executeRaw`SELECT set_config('dotrelay.security_request_log_access', 'expiry', true)`;
           return transaction.securityRequestLog.count();
         }),
-      ).toBe(0);
+      ).toBe(3);
+      expect(
+        (await logs.expire(application, now, { batchSize: 2 })).count,
+      ).toBe(3);
+      expect(await remaining()).toBe(1);
+      // The setting ends with each transaction.
+      expect(await application.securityRequestLog.count()).toBe(0);
     } finally {
       await application.$disconnect();
       await database.$executeRawUnsafe(
