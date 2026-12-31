@@ -37,11 +37,18 @@ const fixture = () => {
   };
   let beforePage: (() => void) | undefined;
   const calls = { chain: 0, revision: 0 };
+  const sizes = { objects: 1n, bytes: 1n };
   const database = {
     $queryRaw: async (
-      _strings: TemplateStringsArray,
+      strings: TemplateStringsArray,
       ..._values: unknown[]
-    ) => {
+    ): Promise<unknown[]> => {
+      if (strings.join("").includes("octet_length"))
+        return rows.map(({ id }) => ({
+          id,
+          objects: sizes.objects,
+          bytes: sizes.bytes,
+        }));
       calls.chain += 1;
       return rows.map(({ id, parentId, environmentId }) => ({
         id,
@@ -83,6 +90,7 @@ const fixture = () => {
   return {
     rows,
     calls,
+    sizes,
     environment,
     database,
     input,
@@ -128,6 +136,34 @@ describe("sync parent-chain pagination", () => {
     expect(page.currentHeadId).toBe(childId);
     expect(page.revisions.map((row) => row.id)).toEqual([parentId, childId]);
     expect(page.nextCursor).toBeNull();
+  });
+
+  test("ends a page before it exceeds the object or byte limit", async () => {
+    const { database, input, sizes } = fixture();
+    const synchronize = async () => {
+      const page = await new SyncRepository().synchronize(database as never, {
+        ...input,
+        limit: 256,
+      });
+      return {
+        ids: page.revisions.map((row) => row.id),
+        next: page.nextCursor?.revisionId ?? null,
+      };
+    };
+    const both = { ids: [parentId, childId], next: null };
+    const first = { ids: [parentId], next: parentId };
+    sizes.objects = 127n;
+    expect(await synchronize()).toEqual(both);
+    sizes.objects = 128n;
+    expect(await synchronize()).toEqual(first);
+    // One Revision at the staging quota is still sent, on its own.
+    sizes.objects = 256n;
+    expect(await synchronize()).toEqual(first);
+    sizes.objects = 1n;
+    sizes.bytes = 8n * 1024n * 1024n;
+    expect(await synchronize()).toEqual(both);
+    sizes.bytes += 1n;
+    expect(await synchronize()).toEqual(first);
   });
 
   test("rejects a cursor beyond the advertised head and a broken parent chain", async () => {

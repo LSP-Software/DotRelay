@@ -58,6 +58,45 @@ describe("protocol API contracts", () => {
     expect(page.length).toBeGreaterThan(0);
   });
 
+  test("carries the largest Revision one operation can stage", () => {
+    const digest = new Uint8Array(48).fill(0x01);
+    const pageWith = (objectCount: number) => ({
+      environmentId: "00000000-0000-4000-8000-000000000002",
+      trustedRevisionId: "00000000-0000-4000-8000-000000000002",
+      trustedRevisionHash: new Uint8Array(48),
+      currentHeadId: "00000000-0000-4000-8000-000000000003",
+      currentHeadHash: digest,
+      projectEpoch: 1n,
+      revisions: [
+        {
+          id: "00000000-0000-4000-8000-000000000003",
+          digest,
+          parentId: null,
+          parentHash: null,
+          mutation: 1,
+          projectEpoch: 1n,
+          authoredAtMs: 1n,
+          rollbackTargetId: null,
+          objects: Array.from({ length: objectCount }, () => ({
+            objectId: crypto.randomUUID(),
+            canonicalBytes: Uint8Array.of(0xa0),
+            digest,
+          })),
+        },
+      ],
+      nextCursor: null,
+    });
+    const largest = decodeSyncPage(
+      encodeSyncPage(pageWith(CBOR_LIMITS.maxStagingObjects)),
+    );
+    expect(largest.revisions[0]?.objects).toHaveLength(
+      CBOR_LIMITS.maxStagingObjects,
+    );
+    expect(() =>
+      encodeSyncPage(pageWith(CBOR_LIMITS.maxSyncObjects + 1)),
+    ).toThrow(ContractError);
+  });
+
   test("parses finalize publication requests with strict JSON", () => {
     const digest = sha384ToHex(new Uint8Array(48).fill(0x02));
     const parsed = parseFinalizePublicationRequest({

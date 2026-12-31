@@ -4,6 +4,7 @@ import {
   canonicalEncode,
   type CborValue,
   encodeProtocolObject,
+  encodeSyncPage,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   parseProtocolObject,
@@ -47,6 +48,7 @@ import {
   OperationRepository,
   ProjectRepository,
   ProtocolObjectRepository,
+  mutationToWire,
   PublicationRepository,
   SecurityRequestLogRepository,
   StagedObjectRepository,
@@ -2960,6 +2962,103 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     expect(page.currentHeadId).toBe(update.revision.id);
     expect(page.nextCursor).toBeNull();
   });
+
+  test("pages a long history so every page fits the synchronization limits", async () => {
+    const { device, projectId, teamId, user } =
+      await createProjectFixture("sync-limits");
+    const publications = new PublicationRepository();
+    const environmentId = crypto.randomUUID();
+    const serverProfile = await database.serverProfile.findFirstOrThrow({
+      where: { users: { some: { id: user.id } } },
+    });
+    const encryption = await generateEncryptionKeyPair();
+    const signing = await generateSigningKeyPair();
+    const fixtureContext = {
+      actorUserId: user.id,
+      actorDeviceId: device.id,
+      projectId,
+      environmentId,
+    };
+    const publicationIds: string[] = [];
+    let head: { readonly id: string; readonly digest: Uint8Array } | null =
+      null;
+    // Each Revision is 42 objects (a definition and a value lane for each
+    // of 20 Variables, the descriptor and the Revision itself).
+    for (let revision = 0; revision < 7; revision += 1) {
+      const artifacts = await createPublicationArtifacts(
+        Array.from({ length: 20 }, (_, index) =>
+          manifestBindingVariable(`LIMIT_${revision}_${index}`),
+        ),
+        {
+          serverProfileId: serverProfile.id,
+          teamId,
+          projectId,
+          environmentId,
+          actorUserId: user.id,
+          actorDeviceId: device.id,
+          projectEpoch: 1,
+          expectedHeadId: head?.id ?? null,
+          expectedHeadHash: head?.digest ?? null,
+          valueRecipientPublicKey: encryption.publicKey,
+          signingPrivateKey: signing.privateKey,
+          mutation: head ? "MANIFEST_UPDATE" : "GENESIS",
+        },
+      );
+      const publication = await publicationFromArtifacts(
+        artifacts,
+        fixtureContext,
+      );
+      if (head) await publications.publishRevision(database, publication);
+      else
+        await new EnvironmentRepository().createWithGenesis(database, {
+          environmentId,
+          projectId,
+          createdByUserId: user.id,
+          publication,
+        });
+      head = {
+        id: publication.revision.id,
+        digest: publication.revisionObject.digest,
+      };
+      publicationIds.push(publication.revision.id);
+    }
+
+    const pages: string[][] = [];
+    let cursor: Awaited<
+      ReturnType<SyncRepository["synchronize"]>
+    >["nextCursor"] = null;
+    do {
+      const page: Awaited<ReturnType<SyncRepository["synchronize"]>> =
+        await new SyncRepository().synchronize(database, {
+          actorUserId: user.id,
+          actorDeviceId: device.id,
+          environmentId,
+          trustedRevisionId: environmentId,
+          trustedRevisionHash: new Uint8Array(48),
+          ...(cursor
+            ? {
+                cursorRevisionId: cursor.revisionId,
+                cursorRevisionHash: cursor.revisionHash,
+              }
+            : {}),
+          limit: 256,
+        });
+      expect(() =>
+        encodeSyncPage({
+          ...page,
+          revisions: page.revisions.map((revision) => ({
+            ...revision,
+            mutation: mutationToWire(revision.mutation),
+          })),
+          nextCursor: null,
+        }),
+      ).not.toThrow();
+      pages.push(page.revisions.map((revision) => revision.id));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(pages.flat()).toEqual(publicationIds);
+    expect(pages.map((page) => page.length)).toEqual([5, 2]);
+  }, 60_000);
 
   test("expires only disposable staging and Security Request Log rows", async () => {
     const { device, user } = await createAuthorizedDeviceFixture();
