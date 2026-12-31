@@ -84,3 +84,28 @@ describe("membership_not_active problem contract", () => {
     expect(problem.title).not.toBe(createProblem("device_not_active").title);
   });
 });
+
+describe("mapPersistenceError transaction failures", () => {
+  const transactionError = (message: string) =>
+    Object.assign(new Error(`Transaction API error: ${message}`), {
+      name: "PrismaClientKnownRequestError",
+      code: "P2028",
+    });
+
+  test("a timed-out or lost database transaction is retryable", () => {
+    for (const message of [
+      "A query cannot be executed on an expired transaction. The timeout for this transaction was 10000 ms, however 12270 ms passed since the start of the transaction.",
+      "Transaction not found. Transaction ID is invalid, refers to an old closed transaction Prisma doesn't have information about anymore, or was obtained before disconnecting.",
+      "Unable to start a transaction in the given time.",
+    ])
+      expect(mapPersistenceError(transactionError(message))?.code).toBe(
+        "service_unavailable",
+      );
+  });
+
+  test("expired staging keeps its own code", () => {
+    expect(
+      mapPersistenceError(new Error("staged object has expired"))?.code,
+    ).toBe("staging_expired");
+  });
+});
