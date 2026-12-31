@@ -30,6 +30,10 @@ let entries: Map<string, string>;
 
 beforeEach(() => {
   fake.install();
+  // The fake keeps every database in one map; a trust pin isn't a Device.
+  (
+    globalThis as unknown as { __fakeIndexedDb: { reset: () => void } }
+  ).__fakeIndexedDb.reset();
   pin = { origin, serverProfileId: crypto.randomUUID() };
   entries = new Map([["unrelated", "kept"]]);
   Object.defineProperty(globalThis, "window", {
@@ -125,6 +129,34 @@ test("the account's Device is found by its keys when the server no longer offers
   await forget(first, null);
   expect(await state(first)).toEqual(gone);
   expect(await state(second)).toEqual(working);
+});
+
+test("a Device nothing remembers any more goes too", async () => {
+  await addAccount();
+  const account = await addAccount();
+  const refused = await createDeviceBootstrap({ pin, userId: account.userId });
+  const storage = createBrowserDeviceStorage(pin);
+  await storage.save(refused.bundle);
+  await forget(account);
+  await expect(
+    storage.load({ pin, deviceId: uuidToBytes(refused.deviceId) }),
+  ).rejects.toThrow();
+});
+
+test("the keys go even when local storage is denied", async () => {
+  const first = await addAccount();
+  const second = await addAccount();
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      get localStorage() {
+        throw new DOMException("local storage is denied", "SecurityError");
+      },
+    },
+  });
+  await forget(second);
+  expect(await second.hasKeys()).toBe(false);
+  expect(await first.hasKeys()).toBe(true);
 });
 
 test("an entry whose keys can't be read is kept, and the account still goes", async () => {

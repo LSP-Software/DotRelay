@@ -1,4 +1,5 @@
 import { createBrowserDeviceStorage, uuidToBytes } from "@dotrelay/client";
+import { bytesToUuid } from "@dotrelay/contracts";
 import { browserAccountKeyPrefix } from "./browser-account-key";
 import { gettingStartedDismissedKey } from "./getting-started";
 
@@ -210,7 +211,8 @@ const storageKeys = (prefix: string): readonly string[] => {
  * Forgets a deleted account and leaves the other accounts in this browser
  * working. The browser's shared Device entry may be another account's, so it
  * goes only when its keys say it is the deleted account's. When no account is
- * left, everything goes, as in forgetThisBrowser.
+ * left, everything goes, as in forgetThisBrowser. The keys go first and on
+ * their own, so a denied local storage doesn't leave them behind.
  */
 export const forgetDeletedAccount = async ({
   origin,
@@ -225,34 +227,25 @@ export const forgetDeletedAccount = async ({
 }>): Promise<void> => {
   if (typeof window === "undefined") return;
   const pin = { origin, serverProfileId };
+  const accountKeys = browserAccountKeyPrefix(origin, serverProfileId, userId);
+  const own = new Set([
+    ...(deviceId ? [deviceId] : []),
+    ...accountDeviceIds(origin, serverProfileId, userId),
+  ]);
   const storage = createBrowserDeviceStorage(pin);
-  const isOwn = async (id: string): Promise<boolean> => {
-    try {
-      const bundle = await storage.load({ pin, deviceId: uuidToBytes(id) });
-      const owner = uuidToBytes(userId);
-      return (
-        bundle.userId.length === owner.length &&
-        bundle.userId.every((byte, index) => byte === owner[index])
-      );
-    } catch {
-      return false;
-    }
-  };
   try {
-    const accountKeys = browserAccountKeyPrefix(
-      origin,
-      serverProfileId,
-      userId,
-    );
-    const shared = readStoredBrowserDeviceId(origin, serverProfileId);
-    const own = new Set([
-      ...(deviceId ? [deviceId] : []),
-      ...accountDeviceIds(origin, serverProfileId, userId),
-      ...storageKeys(accountKeys).map((key) => key.slice(accountKeys.length)),
-    ]);
-    if (shared !== null && !own.has(shared) && (await isOwn(shared)))
-      own.add(shared);
-
+    for (const id of await storage.removeAccount(uuidToBytes(userId)))
+      own.add(bytesToUuid(id));
+  } catch {
+    // Device storage is unavailable, or a removal failed.
+  }
+  for (const id of own)
+    try {
+      await storage.remove({ pin, deviceId: uuidToBytes(id) });
+    } catch {
+      // Not a Device id, or already gone. The others still have to go.
+    }
+  try {
     const local = window.localStorage;
     for (const key of [
       ...storageKeys(accountKeys),
@@ -263,20 +256,12 @@ export const forgetDeletedAccount = async ({
       gettingStartedDismissedKey(userId),
     ])
       local.removeItem(key);
+    const shared = readStoredBrowserDeviceId(origin, serverProfileId);
     if (shared !== null && own.has(shared))
       local.removeItem(browserDeviceIdKey(origin, serverProfileId));
-
-    if (storageKeys("dotrelay.browser-device:").length === 0) {
+    if (storageKeys("dotrelay.browser-device:").length === 0)
       await forgetThisBrowser();
-      return;
-    }
-    for (const id of own)
-      try {
-        await storage.remove({ pin, deviceId: uuidToBytes(id) });
-      } catch {
-        // Not a Device id, or already gone. The others still have to go.
-      }
   } catch {
-    // Storage is unavailable; there is nothing to clear.
+    // Local storage is unavailable; the keys are already gone.
   }
 };

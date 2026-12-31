@@ -34,6 +34,12 @@ export type BrowserDeviceStorage = Readonly<{
   load(scope: DeviceStorageScope): Promise<DevicePrivateBundle>;
   /** Removes a Device's bundle together with its account trust pins. */
   remove(scope: DeviceStorageScope): Promise<void>;
+  /**
+   * Removes every Device of `userId` and returns their ids, including one
+   * nothing else remembers, such as a refused recovery's. A record whose
+   * owner can't be read is kept: it may be another account's.
+   */
+  removeAccount(userId: Uint8Array): Promise<readonly Uint8Array[]>;
   wipe(): Promise<void>;
   /**
    * Account trust pins (ADR 0015), wrapped by the same origin-bound key as
@@ -103,6 +109,10 @@ type IndexedFactory = {
 const indexedFactory = (): IndexedFactory | undefined =>
   (globalThis as unknown as { indexedDB?: IndexedFactory }).indexedDB;
 
+const isOfPin = (record: EncryptedDeviceRecord, pin: ServerProfilePin) =>
+  record.scope.pin.origin === pin.origin &&
+  record.scope.pin.serverProfileId === pin.serverProfileId;
+
 export const createMemoryDeviceRecordStore = (): DeviceRecordStore =>
   Object.freeze({
     read: async (scope) => records.get(scopeKey(scope)) ?? null,
@@ -121,6 +131,8 @@ export const createMemoryDeviceRecordStore = (): DeviceRecordStore =>
           records.delete(key);
       }
     },
+    list: async (pin) =>
+      [...records.values()].filter((record) => isOfPin(record, pin)),
   });
 
 export const createIndexedDbDeviceRecordStore = (
@@ -224,6 +236,12 @@ export const createIndexedDbDeviceRecordStore = (
           );
       }
     },
+    list: async (pin) =>
+      (
+        await transact<readonly EncryptedDeviceRecord[]>("readonly", (store) =>
+          store.getAll(),
+        )
+      ).filter((record) => isOfPin(record, pin)),
   });
 };
 
@@ -315,6 +333,39 @@ export const createBrowserDeviceStorage = (
     return wrappingKey;
   };
 
+  const isOwnedBy = async (
+    { scope, iv, ciphertext, wrappingKey }: EncryptedDeviceRecord,
+    userId: Uint8Array,
+  ): Promise<boolean> => {
+    let plaintext: Uint8Array | undefined;
+    try {
+      plaintext = await unwrapBytes(
+        wrappingKey ?? (await resolveWrappingKey()),
+        iv,
+        ciphertext,
+        wrappingAssociatedData(pin, scope.deviceId),
+        runtime,
+      );
+      const owner = parseDevicePrivateBundle(plaintext, pin).userId;
+      return (
+        owner.length === userId.length &&
+        owner.every((byte, index) => byte === userId[index])
+      );
+    } catch {
+      return false;
+    } finally {
+      zeroize(plaintext);
+    }
+  };
+
+  const removeDevice = async (scope: DeviceStorageScope): Promise<void> => {
+    await recordStore.remove(scope);
+    await recordStore.remove({
+      pin: scope.pin,
+      deviceId: await accountTrustPinsSlot(scope.deviceId, runtime),
+    });
+  };
+
   return Object.freeze({
     durable: options?.recordStore === undefined && defaultIndexedDb,
     save: async (bundle) => {
@@ -383,12 +434,15 @@ export const createBrowserDeviceStorage = (
         zeroize(plaintext);
       }
     },
-    remove: async (scope) => {
-      await recordStore.remove(scope);
-      await recordStore.remove({
-        pin: scope.pin,
-        deviceId: await accountTrustPinsSlot(scope.deviceId, runtime),
-      });
+    remove: removeDevice,
+    removeAccount: async (userId) => {
+      const removed: Uint8Array[] = [];
+      for (const record of (await recordStore.list?.(pin)) ?? []) {
+        if (!(await isOwnedBy(record, userId))) continue;
+        await removeDevice(record.scope);
+        removed.push(record.scope.deviceId);
+      }
+      return removed;
     },
     saveAccountTrustPins: async (deviceId, text) => {
       const slot = await accountTrustPinsSlot(deviceId, runtime);
