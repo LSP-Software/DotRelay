@@ -18,7 +18,12 @@ import {
   type SyncPageWire,
   withResolvedConflicts,
 } from "@dotrelay/client";
-import { generateEncryptionKeyPair, sha384 } from "@dotrelay/contracts";
+import {
+  bytesToUuid,
+  generateEncryptionKeyPair,
+  parseProtocolObject,
+  sha384,
+} from "@dotrelay/contracts";
 import { listEnvironments, listTeams } from "./admin";
 import type { ParsedArguments } from "./args";
 import {
@@ -142,10 +147,51 @@ const liveVariablesByName = (
  * brand-new addition. Only names the baseline never held take the id of the
  * Environment's live Variable, or a new id.
  */
+/**
+ * The Variables whose Value another Device was the last to change. A baseline
+ * says nothing about a name added after it, so this is what tells the file's
+ * own later edit from an old line that would undo someone else's change.
+ */
+export const variablesLastChangedElsewhere = (
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+): ReadonlySet<string> => {
+  const snapshots = synced.workflow.session.revisionSnapshots();
+  const elsewhere = new Set<string>();
+  let previous = new Map<string, string | null>();
+  for (const revision of synced.page.revisions) {
+    const snapshot = snapshots.get(revision.id);
+    if (!snapshot) continue;
+    const signed = revision.objects.find((object) =>
+      object.digest.every((byte, index) => byte === revision.digest[index]),
+    );
+    const device = signed
+      ? parseProtocolObject(signed.canonicalBytes).get(23)
+      : undefined;
+    const own =
+      device instanceof Uint8Array &&
+      bytesToUuid(device) === synced.workflow.deviceId;
+    const current = new Map<string, string | null>();
+    for (const variable of snapshot) {
+      if (variable.tombstone) continue;
+      current.set(variable.id, variable.value);
+      if (
+        previous.has(variable.id) &&
+        previous.get(variable.id) === variable.value
+      )
+        continue;
+      if (own) elsewhere.delete(variable.id);
+      else elsewhere.add(variable.id);
+    }
+    previous = current;
+  }
+  return elsewhere;
+};
+
 export const variablesFromDotenv = (
   entries: readonly ClassifiedDotenvEntry[],
   existing: readonly DecodedVariable[],
   baseline: readonly DecodedVariable[] = [],
+  changedElsewhere: ReadonlySet<string> = new Set(),
 ): readonly DecodedVariable[] => {
   const used = new Set<string>();
   const anchoredByName = liveVariablesByName(baseline);
@@ -169,8 +215,17 @@ export const variablesFromDotenv = (
       throw new CliInvocationError(
         `${entry.name} already exists as ${ownershipSource.ownership === "SHARED_VALUE" ? "a Team" : "an Only me"} variable, so it can't be published as ${ownership === "SHARED_VALUE" ? "a Team" : "an Only me"} one`,
       );
+    // Reusing the id would publish this line over a Value the file never
+    // saw. An id of its own makes the shared name a conflict to resolve.
+    const collides =
+      !anchored &&
+      prior !== undefined &&
+      prior.value !== null &&
+      prior.value !== entry.value &&
+      changedElsewhere.has(prior.id);
+    if (prior) used.add(prior.id);
     const variable = {
-      id: prior?.id ?? crypto.randomUUID(),
+      id: prior && !collides ? prior.id : crypto.randomUUID(),
       name: entry.name,
       description: definition?.description ?? "",
       ownership,

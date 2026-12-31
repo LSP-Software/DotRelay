@@ -60,6 +60,7 @@ import {
   trackedInputWarning,
   unpushedLocalChanges,
   variablesFromDotenv,
+  variablesLastChangedElsewhere,
   withOwnership,
 } from "./workflow-publication";
 import { syncWorkflow } from "./workflow-session";
@@ -571,6 +572,7 @@ export const runProtectedWorkflow = async (
       entries,
       synced.variables,
       prepared.snapshot,
+      variablesLastChangedElsewhere(synced),
     );
     const result = await publish(
       options,

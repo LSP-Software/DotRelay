@@ -44,6 +44,7 @@ import {
   uuidToBytes,
 } from "@dotrelay/contracts";
 import type { StrictJsonClient } from "./admin";
+import { writePublicationBaseline } from "./baseline-store";
 import { createSessionStore } from "./auth";
 import type { CredentialStore } from "./credentials";
 import { CliError, EXIT_CODES } from "./errors";
@@ -7668,7 +7669,10 @@ describe("publication baseline reconciliation", () => {
       readonly hasDraftChange: boolean;
       readonly tombstone?: boolean;
     }>[],
+    /** Signs the second Revision as another Device of this account. */
+    peer?: Awaited<ReturnType<typeof generateSigningKeyPair>>,
   ) => {
+    const peerId = "bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc";
     const bootstrap = await createDeviceBootstrap({
       pin: profile.pin,
       userId: ids.user,
@@ -7762,6 +7766,9 @@ describe("publication baseline reconciliation", () => {
       [...chainedVariables.values()],
       {
         ...baseContext,
+        ...(peer
+          ? { actorDeviceId: peerId, signingPrivateKey: peer.privateKey }
+          : {}),
         expectedHeadId: first.request.revision.id,
         expectedHeadHash: await sha384(firstObject.bytes),
         mutation: "MANIFEST_UPDATE",
@@ -7779,6 +7786,24 @@ describe("publication baseline reconciliation", () => {
       ],
       epochGrant: await sealEpochGrant(bootstrap, heldKey),
       revisions: [firstWire],
+      ...(peer
+        ? {
+            accountMasterKey: generateAccountMasterKey(),
+            signingTrustDevices: [
+              {
+                signingPublicKey: bytesToHex(
+                  await rawSigningPublicKey(peer.publicKey),
+                ),
+                deviceId: peerId,
+                userId: ids.user,
+                deviceActiveFromMs: 0,
+                deviceActiveUntilMs: null,
+                memberSinceMs: 0,
+                memberUntilMs: null,
+              },
+            ],
+          }
+        : {}),
     });
     return { runtime, firstWire, secondWire };
   };
@@ -7846,6 +7871,88 @@ describe("publication baseline reconciliation", () => {
       message: "Published",
     });
     expect(pushed.stderr).not.toContain("deletion_requires_approval");
+  });
+
+  // A first push records an empty Environment as the file's baseline, so the
+  // names it added are in no baseline when the file is pushed again.
+  const afterFirstPush = async (source: string, teammate: boolean) => {
+    const peer = await generateSigningKeyPair();
+    const { runtime, firstWire, secondWire } = await seededRuntime(
+      [
+        {
+          id: apiToken,
+          name: "API_TOKEN",
+          value: "newer",
+          hasDraftChange: true,
+        },
+      ],
+      teammate ? peer : undefined,
+    );
+    const input = `${runtime.stateDirectory}/first.env`;
+    await writePublicationBaseline(runtime.stateDirectory, {
+      environmentId: ids.environment,
+      inputPath: input,
+      revisionId: ids.environment,
+      headHash: "0".repeat(96),
+    });
+    await Bun.write(input, source);
+    let finalized = 0;
+    const scripted = scriptSyncPage(runtime, {
+      environmentId: ids.environment,
+      trustedRevisionId: ids.environment,
+      trustedRevisionHash: new Uint8Array(48),
+      currentHeadId: secondWire.id,
+      currentHeadHash: secondWire.digest,
+      projectEpoch: 1n,
+      revisions: [firstWire, secondWire],
+      nextCursor: null,
+    });
+    const pushed = await run(
+      [
+        "push",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--from",
+        input,
+        "--classify",
+        "ADDED=shared",
+        "--no-input",
+        "--json",
+      ],
+      {
+        ...runtime,
+        gitTrackingProbe: gitOutside,
+        fetch: async (target, init) => {
+          const request = new Request(target as never, init);
+          if (new URL(request.url).pathname.endsWith("/finalize"))
+            finalized += 1;
+          return scripted(target, init);
+        },
+      },
+    );
+    return { pushed, finalized };
+  };
+
+  test("pushing a file again doesn't undo a change made elsewhere since the first push", async () => {
+    const { pushed, finalized } = await afterFirstPush(
+      "API_TOKEN=one\nADDED=1\n",
+      true,
+    );
+    expect(finalized).toBe(0);
+    const diagnostic = JSON.parse(pushed.stderr);
+    expect(diagnostic.category).toBe("conflict");
+    expect(String(diagnostic.detail)).toContain("API_TOKEN");
+  });
+
+  test("pushing a file again publishes this Device's own later edit", async () => {
+    const { pushed, finalized } = await afterFirstPush(
+      "API_TOKEN=edited\n",
+      false,
+    );
+    expect(pushed.stderr).toBe("");
+    expect(finalized).toBe(1);
   });
 
   test("a push after an unconfirmed one still publishes its own changes", async () => {

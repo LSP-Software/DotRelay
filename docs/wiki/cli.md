@@ -268,7 +268,9 @@ tombstone.
 A line that still matches the baseline never undoes a teammate's change. If the Environment
 deleted a Variable since the baseline, an unchanged line lets the deletion stand, and an edited
 line pauses as a conflict. The same holds when a teammate deleted the Variable and then added a
-new one under the same name. A file with no recorded baseline (a new machine, cleared state, or a
+new one under the same name. A name the baseline does not hold, such as one this file added in its
+first push, also pauses as a conflict when its Value differs and another Device was the last to
+change it. A file with no recorded baseline (a new machine, cleared state, or a
 path spelled differently) prints a notice that each differing Value in it will replace the
 remote one, and suggests `dotrelay pull` first. Under `--no-input` that push is refused when it
 would replace or remove an existing Value, until the file is pulled or `--force` is passed;
