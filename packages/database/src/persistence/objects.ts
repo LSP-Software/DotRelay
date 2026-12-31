@@ -65,6 +65,10 @@ export class ProtocolObjectRepository {
   }
 }
 
+/** The staged object that holds an operation's command. */
+export const COMMAND_STAGE_OBJECT_ID =
+  "00000000-0000-4000-8000-0000000000c0" as const;
+
 export type StageObjectInput = Readonly<{
   readonly operationId: string;
   readonly objectId: string;
@@ -142,11 +146,17 @@ export class StagedObjectRepository {
       Array<{ count: bigint; bytes: bigint }>
     >`
         SELECT COUNT(*) AS "count", COALESCE(SUM(octet_length(s."canonicalBytes")), 0) AS "bytes"
-        FROM "staged_objects" s JOIN "devices" d ON d."id" = s."actorDeviceId"
+        FROM "staged_objects" s
+        JOIN "devices" d ON d."id" = s."actorDeviceId"
+        JOIN "operations" o ON o."id" = s."operationId"
         WHERE d."userId" = ${operation.actorUserId}
-          AND s."committedAt" IS NULL`;
+          AND s."committedAt" IS NULL
+          AND NOT (o."status" = 'COMMITTED' AND s."objectId" = ${COMMAND_STAGE_OBJECT_ID}::uuid)`;
     // Expired but not yet deleted rows still occupy storage, so they count
-    // against the quota until the scheduled expiry removes them.
+    // against the quota until the scheduled expiry removes them. A finished
+    // operation's command waits for that expiry too, but the push it belongs
+    // to is over, so it must not shrink the next one. Objects a finished
+    // operation staged and never used still count.
     const maxObjects = Math.min(
       input.limits?.stagingObjects ?? PERSISTENCE_LIMITS.maxStagingObjects,
       PERSISTENCE_LIMITS.maxStagingObjects,
