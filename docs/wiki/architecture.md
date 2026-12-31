@@ -51,6 +51,7 @@ and Values `1 MiB` validated UTF-8.
 
 The staging ceiling also counts an operation's command, so one Revision can add or edit at most
 `126` Variables. `createPublicationArtifacts` refuses more before anything is sent.
+`publishVariables` in `packages/client` publishes larger changes as a chain of Revisions.
 
 The public problem registry is in `packages/contracts/src/errors.ts`. It preserves the stable
 status mapping: malformed requests and crypto objects `400`; authentication `401`; authorization

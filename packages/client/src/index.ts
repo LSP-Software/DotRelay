@@ -310,6 +310,11 @@ export {
   verifySyncPage,
 } from "./sync/publication";
 export {
+  PartialPublicationError,
+  planRevisions,
+  publishVariables,
+} from "./sync/publish";
+export {
   createVerifiedEnvironmentSession,
   ownSigningTrust,
   type TrustedHistory,
