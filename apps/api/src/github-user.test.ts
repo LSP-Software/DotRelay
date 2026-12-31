@@ -198,7 +198,7 @@ test("a rate limit is retried within budget and then resolved", async () => {
     if (calls < 3)
       return new Response("rate limited", {
         status: 429,
-        headers: { "Retry-After": "42" },
+        headers: { "Retry-After": "7" },
       });
     return Response.json({ id: 583231, login: "octocat" });
   }) as typeof fetch;
@@ -222,7 +222,7 @@ test("a rate limit is retried within budget and then resolved", async () => {
     login: "octocat",
   });
   expect(calls).toBe(3);
-  expect(sleeps).toEqual([30_000, 30_000]);
+  expect(sleeps).toEqual([7000, 7000]);
 });
 
 test("a rejected credential is a definitive denial, not an outage", async () => {
@@ -304,4 +304,36 @@ test("a 200 without a usable user payload is an outage, not a denial", async () 
   );
 
   expect(outcome).toEqual({ code: "github_unavailable" });
+});
+
+test("a rate limit longer than the budget is reported at once with its window", async () => {
+  let time = 0;
+  let calls = 0;
+  const outcome = await resolveGitHubUserIdentity(
+    delegatedAuth([{ providerId: "github", accessToken: "ghu_t" }]),
+    "auth-user",
+    "octocat",
+    {
+      fetch: (async (_input: string | URL | Request) => {
+        calls += 1;
+        // Past the deadline the real request is aborted.
+        if (time >= 30_000) throw new Error("aborted");
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "Retry-After": "60" },
+        });
+      }) as typeof fetch,
+      sleep: async (ms) => {
+        time += ms;
+      },
+      now: () => time,
+    },
+  );
+
+  expect(outcome).toEqual({
+    code: "github_rate_limited",
+    retryAfterSeconds: 60,
+  });
+  expect(calls).toBe(1);
+  expect(time).toBe(0);
 });

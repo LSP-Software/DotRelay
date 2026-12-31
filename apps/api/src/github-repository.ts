@@ -370,8 +370,12 @@ export const resolveGitHubRepositoryIdentity = async (
               RESOLVE_RETRY_MAX_DELAY_MS,
               RESOLVE_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
             );
-      await sleep(Math.min(retryAfterMs, Math.max(0, deadlineAt - now())));
-      continue;
+      // A wait the budget cannot hold would end in an aborted request that
+      // reads as an outage, so this answer is final instead.
+      if (now() + retryAfterMs < deadlineAt) {
+        await sleep(retryAfterMs);
+        continue;
+      }
     }
     if (rateLimited) {
       const retryAfterSeconds =

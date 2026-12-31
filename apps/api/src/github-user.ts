@@ -207,8 +207,12 @@ export const resolveGitHubUserIdentity = async (
               USER_RETRY_MAX_DELAY_MS,
               USER_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
             );
-      await sleep(Math.min(retryAfterMs, Math.max(0, deadlineAt - now())));
-      continue;
+      // A wait the budget cannot hold would end in an aborted request that
+      // reads as an outage, so this answer is final instead.
+      if (now() + retryAfterMs < deadlineAt) {
+        await sleep(retryAfterMs);
+        continue;
+      }
     }
     if (secondaryRateLimited || response.status === 429) {
       const retryAfterSeconds =
