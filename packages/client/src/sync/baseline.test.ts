@@ -236,4 +236,29 @@ describe("publication baseline reconciliation", () => {
     expect(resolved.filter((entry) => entry.hasDraftChange)).toHaveLength(0);
     expect(resolved[0]?.value).toBe("remote");
   });
+
+  test("a rename still meets a teammate's edit as a conflict", () => {
+    const input = {
+      baseline: [variable("a", "OLD_NAME", "one")],
+      draft: [variable("a", "NEW_NAME", "one")],
+      remoteChangedVariableIds: new Set(["a"]),
+    };
+    const reconciliation = reconcilePublicationBaseline({
+      ...input,
+      remote: [variable("a", "OLD_NAME", "theirs")],
+    });
+    expect(reconciliation.merged).toEqual([]);
+    const conflict = reconciliation.conflicts[0];
+    expect(conflict).toMatchObject({ kinds: ["definition", "value"] });
+    if (!conflict) throw new Error("expected a conflict");
+    expect(applyBaselineResolution(conflict, "local")[0]).toMatchObject({
+      name: "NEW_NAME",
+      previousName: "OLD_NAME",
+      hasDraftChange: true,
+    });
+    // The replaced name alone never makes an unchanged Variable a change.
+    expect(applyBaselineResolution(conflict, "remote")[0]).not.toHaveProperty(
+      "previousName",
+    );
+  });
 });

@@ -607,27 +607,16 @@ export const publicationFloor = (
   return floor === undefined ? {} : { authoredAtNotBeforeMs: floor };
 };
 
-export const publish = async (
-  options: WorkflowOptions,
-  parsed: ParsedArguments,
-  variables: readonly DecodedVariable[],
-  mutation: "GENESIS" | "MANIFEST_UPDATE" | "ROLLBACK",
-  rollback?: Readonly<{
-    target: string;
-    ids: readonly string[];
-    values: ReadonlyMap<string, string | null>;
-  }>,
-  reconciliation?: PublicationReconciliation,
-): Promise<Record<string, unknown>> => {
-  const synced = await syncWorkflow(options, parsed, { quiet: true });
+/**
+ * Finishes a publication an earlier command left unconfirmed, and says
+ * whether there was one. It may land now, on any Environment this Device
+ * publishes to, so a caller that already read the history reads it again.
+ */
+export const settleEarlierPublication = async (
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+): Promise<boolean> => {
   try {
-    const recovered = await synced.workflow.transport.recoverPublication?.();
-    if (recovered)
-      return {
-        revision: recovered.revisionId,
-        message:
-          "Your earlier publish already went through; no new revision was created",
-      };
+    return Boolean(await synced.workflow.transport.recoverPublication?.());
   } catch (error) {
     if (error instanceof PublicationJournalError)
       throw new CliError(
@@ -651,6 +640,22 @@ export const publish = async (
       "publication_uncertain",
     );
   }
+};
+
+export const publish = async (
+  options: WorkflowOptions,
+  parsed: ParsedArguments,
+  variables: readonly DecodedVariable[],
+  mutation: "GENESIS" | "MANIFEST_UPDATE" | "ROLLBACK",
+  rollback?: Readonly<{
+    target: string;
+    ids: readonly string[];
+    values: ReadonlyMap<string, string | null>;
+  }>,
+  reconciliation?: PublicationReconciliation,
+): Promise<Record<string, unknown>> => {
+  const synced = await syncWorkflow(options, parsed, { quiet: true });
+  await settleEarlierPublication(synced);
   let draftVariables: readonly PublicationDraft[];
   if (mutation === "ROLLBACK" && rollback)
     draftVariables = draftForRollback(synced.variables, variables, rollback);

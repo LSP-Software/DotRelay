@@ -21,7 +21,11 @@ export type BaselineConflict = Readonly<{
 }>;
 
 export type ReconciledVariable = DecodedVariable &
-  Readonly<{ readonly hasDraftChange: boolean }>;
+  Readonly<{
+    readonly hasDraftChange: boolean;
+    /** The Environment's live name for a Variable this draft renames. */
+    readonly previousName?: string;
+  }>;
 
 export type BaselineReconciliation = Readonly<{
   readonly merged: readonly ReconciledVariable[];
@@ -103,6 +107,9 @@ const withChange = (
   Object.freeze({
     ...variable,
     hasDraftChange: !sameOutcome(outcomeOf(variable), outcomeOf(remote)),
+    ...(remote && !remote.tombstone && remote.name !== variable.name
+      ? { previousName: remote.name }
+      : {}),
   });
 
 const kindsBetween = (

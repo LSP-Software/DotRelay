@@ -282,12 +282,14 @@ export {
   decodeSyncVariables,
   isRollbackRevision,
   MAX_REVISION_CLOCK_SKEW_MS,
+  MAX_REVISION_VARIABLES,
   type MembershipPeriod,
   openLane,
   type PublicationArtifacts,
   type PublicationContext,
   type PublicationMutationKind,
   type PublicationReview,
+  PublicationTooLargeError,
   type PublicationVariable,
   type RevisionSigningTrust,
   type RevisionSigningTrustEntry,
@@ -307,6 +309,11 @@ export {
   validateRollbackRevision,
   verifySyncPage,
 } from "./sync/publication";
+export {
+  PartialPublicationError,
+  planRevisions,
+  publishVariables,
+} from "./sync/publish";
 export {
   createVerifiedEnvironmentSession,
   ownSigningTrust,
