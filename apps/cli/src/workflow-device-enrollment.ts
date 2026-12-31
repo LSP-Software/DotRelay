@@ -861,6 +861,31 @@ export const completeDeviceEnrollment = async (
       {},
       "profile_mismatch",
     );
+  // A machine that has since got a working Device, for example with the
+  // recovery code, keeps it: the request's Device has no account key yet.
+  const recorded = options.deviceId
+    ? null
+    : await readDeviceId(
+        deviceMetadataPath(options.stateDirectory, options.profile.pin),
+      );
+  if (
+    recorded &&
+    recorded.toLowerCase() !== artifact.deviceId.toLowerCase() &&
+    (await isUsableLocalDevice(options, recorded).catch((error: unknown) => {
+      if (
+        error instanceof CliError &&
+        ["device_bundle_missing", "device_bundle_invalid"].includes(error.code)
+      )
+        return false;
+      throw error;
+    }))
+  )
+    throw new CliError(
+      "conflict",
+      "This machine already works as another device on your account, so it doesn't need this request. Nothing was changed.",
+      {},
+      "state_conflict",
+    );
   // A second enroll on this machine records a newer Device. The person may
   // still have approved the earlier request, whose keys are here too.
   const startedHere = await Promise.resolve()

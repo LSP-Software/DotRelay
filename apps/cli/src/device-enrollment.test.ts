@@ -263,6 +263,33 @@ describe.concurrent("enrolling this machine", () => {
     expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
   });
 
+  test("an old request doesn't replace a Device recovered since", async () => {
+    const server = createServer();
+    await using first = await createMachine(server);
+    const login = await first.run("login");
+    await using machine = await createMachine(server);
+    await machine.run("login");
+    const request = machine.path("request.json");
+    const begun = await machine.run("device", "enroll", "--output", request);
+    const code = machine.path("code.txt");
+    await writeFile(code, String(login.value.recoveryCode), { mode: 0o600 });
+    const recovered = await machine.run(
+      "device",
+      "recover",
+      "--recovery-code-file",
+      code,
+    );
+    expect(recovered.exitCode).toBe(0);
+    server.activate(String(begun.value.deviceId));
+
+    const complete = await machine.run("device", "complete", "--from", request);
+    expect(complete.exitCode).toBe(4);
+    expect(complete.stderr).toContain("already works as another device");
+    expect(await machine.recordedDevice()).toBe(
+      String(recovered.value.deviceId),
+    );
+  });
+
   test("a machine that gets the account key joins the signed roster", async () => {
     const rosters = "/api/v1/account-keys/rosters";
     const server = createServer();
