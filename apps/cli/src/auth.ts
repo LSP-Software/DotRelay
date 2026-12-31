@@ -523,8 +523,9 @@ export const openVerificationPage = async (
   spawn: VerificationPageSpawner = (command) =>
     Bun.spawn([...command], { stdout: "ignore", stderr: "ignore" }),
   gracePeriodMs: number = OPEN_GRACE_PERIOD_MS,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<void> => {
-  const command = verificationPageCommand(process.platform, url);
+  const command = verificationPageCommand(platform, url);
   let child: VerificationPageProcess;
   try {
     child = spawn(command);
@@ -548,7 +549,8 @@ export const openVerificationPage = async (
     if (outcome.kind === "grace-expired") return;
     if (outcome.kind === "spawn-failed")
       throw browserOpenFailure(BROWSER_OPEN_FAILED_DETAIL);
-    if (outcome.exitCode !== 0)
+    // explorer.exe exits with 1 after it has opened the page.
+    if (outcome.exitCode !== 0 && platform !== "win32")
       throw browserOpenFailure(BROWSER_OPEN_FAILED_DETAIL);
   } finally {
     if (grace !== undefined) clearTimeout(grace);
