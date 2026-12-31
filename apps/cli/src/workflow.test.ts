@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import {
   accountFingerprint,
   deviceKeyFingerprint,
@@ -33,6 +33,7 @@ import {
   bytesToUuid,
   createProblem,
   encodeProtocolObject,
+  decodeSyncPage,
   encodeSyncPage,
   exportSigningPublicKey,
   generateEncryptionKeyPair,
@@ -590,8 +591,20 @@ const setup = async (
   };
   const stagedObjects = new Map<string, Uint8Array>();
   let revisions: SyncPageWire["revisions"] = options.revisions ?? [];
-  const syncPage = () => {
+  // Serves at most 256 objects in each page, whole Revisions only, as the
+  // service does.
+  const syncPage = (cursor?: string) => {
     const previous = revisions.at(-1);
+    const start = cursor
+      ? revisions.findIndex((revision) => revision.id === cursor) + 1
+      : 0;
+    let end = start;
+    let objects = 0;
+    for (const revision of revisions.slice(start)) {
+      objects += revision.objects.length;
+      if (end > start && objects > 256) break;
+      end += 1;
+    }
     return encodeSyncPage({
       environmentId: ids.environment,
       trustedRevisionId: ids.environment,
@@ -605,8 +618,9 @@ const setup = async (
           revision.projectEpoch > highest ? revision.projectEpoch : highest,
         1n,
       ),
-      revisions,
-      nextCursor: null,
+      revisions: revisions.slice(start, end),
+      nextCursor:
+        end < revisions.length ? (revisions[end - 1]?.id ?? null) : null,
     });
   };
   const fetcher: FetchFunction = async (
@@ -615,7 +629,12 @@ const setup = async (
   ): Promise<Response> => {
     const request = new Request(input as never, init);
     const path = new URL(request.url).pathname;
-    if (path.endsWith("/sync")) return new Response(syncPage());
+    if (path.endsWith("/sync")) {
+      const body = (await request.json().catch(() => ({}))) as {
+        pagination?: { cursor?: string };
+      };
+      return new Response(syncPage(body.pagination?.cursor));
+    }
     if (path.endsWith("/begin"))
       return Response.json({
         operationId: crypto.randomUUID(),
@@ -660,6 +679,14 @@ const setup = async (
           { status: 400 },
         );
       const previous = revisions.at(-1);
+      // Some tests script a newer /sync page than this history, so only a
+      // head this history has moved past is stale.
+      if (
+        revisions
+          .slice(0, -1)
+          .some((candidate) => candidate.id === body.expectedHeadId)
+      )
+        return Response.json(createProblem("stale_head"), { status: 409 });
       // Mirror the database revisions_parent_shape_check and the API's
       // genesis_exists guard so a permissive fake can never hide a mutation
       // that the real Server Profile would reject.
@@ -6200,6 +6227,81 @@ describe("peer grant provisioning during ordinary reads", () => {
     expect(scripted.calls).toHaveLength(0);
   });
 
+  test("a pull shares more Variables than one Revision holds with your other Devices", async () => {
+    const bootstrap = await createDeviceBootstrap({
+      pin: profile.pin,
+      userId: ids.user,
+      deviceId: ids.device,
+    });
+    // Without a Project key, every Value is sealed to this Device alone.
+    const alone = await setup({ bootstrap });
+    const input = `${alone.stateDirectory}/large.env`;
+    const names = Array.from({ length: 130 }, (_, index) => `VAR_${index}`);
+    await Bun.write(input, names.map((name) => `${name}=1\n`).join(""));
+    const target = [
+      "--profile",
+      "relay",
+      "--environment",
+      ids.environment,
+      "--no-input",
+    ];
+    const pushed = await run(
+      [
+        "push",
+        ...target,
+        "--from",
+        input,
+        "--json",
+        ...names.flatMap((name) => ["--classify", `${name}=shared`]),
+      ],
+      { ...alone, gitTrackingProbe: gitOutside },
+    );
+    expect(pushed.stderr).toBe("");
+    const revisions: SyncPageWire["revisions"][number][] = [];
+    let cursor: string | null = null;
+    do {
+      const response = await alone.fetch(
+        `${profile.pin.origin}/api/v1/environments/${ids.environment}/sync`,
+        {
+          method: "POST",
+          body: JSON.stringify({ pagination: cursor ? { cursor } : {} }),
+        },
+      );
+      const page = decodeSyncPage(new Uint8Array(await response.arrayBuffer()));
+      revisions.push(...page.revisions);
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    const runtime = await setupWithAccount({
+      bootstrap,
+      epochGrant: await sealEpochGrant(
+        bootstrap,
+        crypto.getRandomValues(new Uint8Array(32)),
+      ),
+      peerDevices: [await makePeer(true)],
+      revisions,
+    });
+    let finalized = 0;
+    const pull = () =>
+      run(["pull", ...target, "--stdout"], {
+        ...runtime,
+        fetch: async (url, init) => {
+          const request = new Request(url as never, init);
+          if (new URL(request.url).pathname.endsWith("/finalize"))
+            finalized += 1;
+          return runtime.fetch(request);
+        },
+      });
+    const shared = await pull();
+    expect(shared.stderr).toBe("");
+    expect(shared.stdout.trim().split("\n")).toHaveLength(130);
+    expect(finalized).toBe(3);
+    // Everything is readable with the Project key now, so nothing is resent.
+    const again = await pull();
+    expect(again.stderr).toBe("");
+    expect(finalized).toBe(3);
+  }, 60_000);
+
   test("a rejected peer provisioning leaves the verified read intact", async () => {
     const bootstrap = await createDeviceBootstrap({
       pin: profile.pin,
@@ -7582,6 +7684,337 @@ describe("pull against an unreadable Manifest", () => {
     expect(String(diagnostic.detail)).toContain("device enroll");
     expect(result.stdout).not.toContain("actor-secret");
   });
+});
+
+describe("pushes too large for one Revision", () => {
+  const names = (count: number) =>
+    Array.from({ length: count }, (_, index) => `VAR_${index}`);
+  const dotenv = (
+    count: number,
+    changed: Readonly<Record<string, string>> = {},
+  ) =>
+    Object.entries({
+      ...Object.fromEntries(
+        names(count).map((name) => [name, `${name}-value`]),
+      ),
+      ...changed,
+    })
+      .map(([name, value]) => `${name}=${value}\n`)
+      .join("");
+
+  // The service answers a repeated finalize with the first one's result.
+  const committed = new Map<string, Response>();
+
+  // The service's own limit: 256 objects for each operation, the command
+  // included.
+  const withStagingQuota = (
+    fetcher: FetchFunction,
+    before: (
+      step: "begin" | "finalize",
+      finalized: number,
+    ) => Promise<Response | "lose the reply" | undefined> = () =>
+      Promise.resolve(undefined),
+    // Objects an interrupted push left behind.
+    leftover = 0,
+  ) => {
+    let staged = 0;
+    let finalized = 0;
+    let offline = false;
+    const fetch: FetchFunction = async (input, init) => {
+      const request = new Request(input as never, init);
+      const { pathname } = new URL(request.url);
+      if (pathname.endsWith("/begin")) {
+        await before("begin", finalized);
+        staged = leftover + 1;
+      }
+      if (pathname.includes("/staging/")) {
+        staged += 1;
+        if (staged > 256)
+          return Response.json(createProblem("payload_too_large"), {
+            status: 413,
+          });
+      }
+      if (pathname.endsWith("/finalize")) {
+        if (offline) throw new TypeError("connection lost");
+        const repeated = committed.get(pathname);
+        if (repeated) return repeated.clone();
+        const answer = await before("finalize", finalized);
+        if (answer === "lose the reply") {
+          offline = true;
+          committed.set(pathname, await fetcher(request));
+          throw new TypeError("connection lost");
+        }
+        if (answer) return answer;
+        finalized += 1;
+      }
+      return fetcher(request);
+    };
+    return fetch;
+  };
+
+  const push = async (
+    runtime: Awaited<ReturnType<typeof setup>>,
+    source: string,
+    fetch: FetchFunction,
+    extra: readonly string[] = ["--json"],
+    file = "large.env",
+  ) => {
+    const input = `${runtime.stateDirectory}/${file}`;
+    await Bun.write(input, source);
+    return run(
+      [
+        "push",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--from",
+        input,
+        ...source
+          .trim()
+          .split("\n")
+          .flatMap((line) => ["--classify", `${line.split("=")[0]}=shared`]),
+        "--no-input",
+        ...extra,
+      ],
+      { ...runtime, fetch, gitTrackingProbe: gitOutside },
+    );
+  };
+
+  const published = async (runtime: Awaited<ReturnType<typeof setup>>) => {
+    const exported = await run(
+      [
+        "export",
+        "--format",
+        "json",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+      ],
+      runtime,
+    );
+    expect(exported.stderr).toBe("");
+    return JSON.parse(exported.stdout) as Record<string, string>;
+  };
+
+  for (const { count, revisions } of [
+    { count: 126, revisions: 1 },
+    { count: 127, revisions: 3 },
+    { count: 300, revisions: 5 },
+  ])
+    test(`publishes ${count} Variables in ${revisions === 1 ? "one Revision" : `${revisions} Revisions`}`, async () => {
+      const runtime = await setup();
+      const pushed = await push(
+        runtime,
+        dotenv(count),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(pushed.stderr).toBe("");
+      const report = JSON.parse(pushed.stdout);
+      expect(report).toMatchObject({ message: "Published", lanes: count * 2 });
+      if (revisions === 1) expect(report.revisions).toBeUndefined();
+      else {
+        expect(report.revisions).toHaveLength(revisions);
+        expect(report.revision).toBe(report.revisions.at(-1));
+      }
+      const values = await published(runtime);
+      expect(Object.keys(values)).toHaveLength(count);
+      expect(values[`VAR_${count - 1}`]).toBe(`VAR_${count - 1}-value`);
+    }, 60_000);
+
+  test("says what a split push is doing", async () => {
+    const runtime = await setup();
+    let written = "";
+    const output = new Writable({
+      write: (chunk, _encoding, done) => {
+        written += String(chunk);
+        done();
+      },
+    });
+    const pushed = await push(
+      {
+        ...runtime,
+        terminal: { input: new PassThrough(), output },
+      } as never,
+      dotenv(127),
+      withStagingQuota(runtime.fetch),
+      [],
+    );
+    expect(pushed.exitCode).toBe(0);
+    const text = written.replace(/\s+/g, " ");
+    expect(text).toContain("127 changes don't fit in one revision");
+    expect(text).toContain("Published 62 of 127 changes");
+    expect(text).toContain("Published 127 of 127 changes");
+    expect(pushed.stdout).toContain("in 3 revisions");
+  }, 60_000);
+
+  test("a push interrupted after its first Revision finishes when run again", async () => {
+    const runtime = await setup();
+    const source = dotenv(127);
+    const interrupted = await push(
+      runtime,
+      source,
+      withStagingQuota(runtime.fetch, async (step, finalized) =>
+        step === "finalize" && finalized === 1
+          ? Response.json(createProblem("state_conflict"), { status: 409 })
+          : undefined,
+      ),
+    );
+    expect(interrupted.exitCode).not.toBe(0);
+    const diagnostic = JSON.parse(interrupted.stderr);
+    expect(diagnostic).toMatchObject({
+      code: "state_conflict",
+      changedCount: 62,
+    });
+    expect(diagnostic.detail).toContain(
+      "62 of 127 changes are published and saved",
+    );
+    expect(diagnostic.detail).toContain("Run the same command again");
+    expect(Object.keys(await published(runtime))).toHaveLength(62);
+
+    const finished = await push(
+      runtime,
+      source,
+      withStagingQuota(runtime.fetch),
+    );
+    expect(finished.stderr).toBe("");
+    // Only the rest is sent, and it fits one Revision.
+    const report = JSON.parse(finished.stdout);
+    expect(report).toMatchObject({ message: "Published", lanes: 130 });
+    expect(report.revisions).toBeUndefined();
+    expect(Object.keys(await published(runtime))).toHaveLength(127);
+  }, 60_000);
+
+  for (const { lost, saved } of [
+    { lost: 0, saved: "Not all of the 127 changes are published" },
+    { lost: 1, saved: "62 of 127 changes are published and saved" },
+  ])
+    test(`a lost reply for Revision ${lost + 1} is not a success, and the next push publishes the rest`, async () => {
+      const runtime = await setup();
+      const interrupted = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch, async (step, finalized) =>
+          step === "finalize" && finalized === lost
+            ? "lose the reply"
+            : undefined,
+        ),
+      );
+      expect(interrupted.exitCode).not.toBe(0);
+      expect(interrupted.stdout).toBe("");
+      const diagnostic = JSON.parse(interrupted.stderr);
+      expect(diagnostic.code).toBe("publication_uncertain");
+      expect(diagnostic.detail).toContain(saved);
+      expect(diagnostic.detail).toContain("Run the same command again");
+
+      const finished = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(finished.stderr).toBe("");
+      // The lost Revision was saved, so only what follows it is sent.
+      expect(JSON.parse(finished.stdout)).toMatchObject({
+        message: "Published",
+        lanes: (127 - 62 * (lost + 1)) * 2,
+      });
+      expect(Object.keys(await published(runtime))).toHaveLength(127);
+      const unchanged = await push(
+        runtime,
+        dotenv(127),
+        withStagingQuota(runtime.fetch),
+      );
+      expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
+    }, 60_000);
+
+  test("says when to try again when an interrupted push fills the staging room", async () => {
+    const runtime = await setup();
+    const blocked = await push(
+      runtime,
+      dotenv(1),
+      withStagingQuota(runtime.fetch, undefined, 255),
+    );
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stdout).toBe("");
+    const diagnostic = JSON.parse(blocked.stderr);
+    expect(diagnostic.code).toBe("payload_too_large");
+    expect(diagnostic.detail).toContain("a push of yours that was interrupted");
+    expect(diagnostic.detail).toContain("within 24 hours of that push");
+    expect(diagnostic.detail).toContain("Nothing was published");
+  }, 60_000);
+
+  test("publishes in smaller Revisions when an interrupted push takes half the room", async () => {
+    const runtime = await setup();
+    let written = "";
+    const output = new Writable({
+      write: (chunk, _encoding, done) => {
+        written += String(chunk);
+        done();
+      },
+    });
+    const pushed = await push(
+      {
+        ...runtime,
+        terminal: { input: new PassThrough(), output },
+      } as never,
+      dotenv(126),
+      withStagingQuota(runtime.fetch, undefined, 128),
+      [],
+    );
+    expect(pushed.exitCode).toBe(0);
+    expect(written.replace(/[\s│]+/g, " ")).toContain(
+      "published in smaller revisions",
+    );
+    expect(pushed.stdout).toContain("in 3 revisions");
+    expect(Object.keys(await published(runtime))).toHaveLength(126);
+  }, 60_000);
+
+  test("a teammate's Revision partway stops the rest and is kept", async () => {
+    const runtime = await setup();
+    const theirs = `${dotenv(62, { VAR_0: "theirs" })}TEAM=1\n`;
+    const interrupted = await push(
+      runtime,
+      dotenv(127, { VAR_0: "mine" }),
+      withStagingQuota(runtime.fetch, async (step, finalized) => {
+        if (step !== "begin" || finalized !== 1) return undefined;
+        const teammate = await push(
+          runtime,
+          theirs,
+          runtime.fetch,
+          ["--json", "--force"],
+          "teammate.env",
+        );
+        expect(teammate.stderr).toBe("");
+        return undefined;
+      }),
+    );
+    const diagnostic = JSON.parse(interrupted.stderr);
+    expect(diagnostic).toMatchObject({ code: "stale_head", changedCount: 62 });
+    expect(diagnostic.detail).toContain(
+      "62 of 127 changes are published and saved. Then someone else published",
+    );
+    // The same file again would undo the teammate's change, so it is refused.
+    const conflicting = await push(
+      runtime,
+      dotenv(127, { VAR_0: "mine" }),
+      withStagingQuota(runtime.fetch),
+    );
+    expect(JSON.parse(conflicting.stderr).category).toBe("conflict");
+    const kept = await published(runtime);
+    expect(kept.VAR_0).toBe("theirs");
+    expect(Object.keys(kept)).toHaveLength(63);
+    // With their change in the file, the rest goes out.
+    const finished = await push(
+      runtime,
+      `${dotenv(127, { VAR_0: "theirs" })}TEAM=1\n`,
+      withStagingQuota(runtime.fetch),
+    );
+    expect(finished.stderr).toBe("");
+    const all = await published(runtime);
+    expect(all).toMatchObject({ VAR_0: "theirs", TEAM: "1" });
+    expect(Object.keys(all)).toHaveLength(128);
+  }, 60_000);
 });
 
 describe("publication baseline reconciliation", () => {

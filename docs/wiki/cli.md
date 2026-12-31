@@ -265,6 +265,16 @@ and leaves the file and the baseline untouched. A successful publication does no
 baseline. A Variable that is in the baseline and absent from the file becomes a signed
 tombstone.
 
+One Revision holds at most 126 added or edited Variables. `push` and `init` publish a larger change
+as several Revisions and report each one as it lands, also under `--no-input`; `--json` lists their
+ids in `revisions`. Until the last one lands, a teammate who pulls gets only some of the Variables.
+If it stops partway, the command fails and says how many changes are saved. Running the same command
+again publishes the rest. A rollback is never split.
+
+A push that is killed can leave its unfinished upload on the server for up to 24 hours, and that
+upload counts against the same limit. The next push then goes out in smaller Revisions, or stops
+with `payload_too_large` and says when to run it again.
+
 A line that still matches the baseline never undoes a teammate's change. If the Environment
 deleted a Variable since the baseline, an unchanged line lets the deletion stand, and an edited
 line pauses as a conflict. The same holds when a teammate deleted the Variable and then added a
