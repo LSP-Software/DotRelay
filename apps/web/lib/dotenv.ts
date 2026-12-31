@@ -17,14 +17,25 @@ export class DotenvError extends Error {
 
 const variableName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-const escapeHelp = 'only \\\\, \\", \\$, \\`, \\n, \\r and \\t are supported';
-
 // Whether the `$` at `index` starts a reference an expander resolves:
 // `$NAME`, `${NAME}`, or `${NAME:-default}` and its kin.
 const REFERENCE_AT =
   /^\$(?:[A-Za-z_]|\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=+?][^}]*)?\})/;
 const startsReference = (text: string, index: number): boolean =>
   REFERENCE_AT.test(text.slice(index));
+
+// As in the CLI, `\$` before a variable reference (`\$NAME`, `\${NAME}`) is
+// expansion syntax and stays in the Value as written; before anything else
+// it means a plain `$`. Any other backslash sequence, such as the `\U` in
+// `"C:\Users"`, is kept literally.
+const DECODED_ESCAPES: Readonly<Record<string, string>> = {
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  "\\": "\\",
+  '"': '"',
+  "`": "`",
+};
 
 const readQuotedValue = (
   lines: readonly string[],
@@ -50,36 +61,17 @@ const readQuotedValue = (
       if (ch === quote) return { value: chunks.join(""), line, col };
       if (quote === '"' && ch === "\\") {
         const next = text[col + 1];
-        if (next === undefined)
-          throw new DotenvError(
-            `A backslash at the end of line ${line + 1}, column ${col + 1} in the double-quoted value for ${name} is not a supported escape; ${escapeHelp}.`,
-          );
-        if (
-          next !== "n" &&
-          next !== "r" &&
-          next !== "t" &&
-          next !== "\\" &&
-          next !== '"' &&
-          next !== "$" &&
-          next !== "`"
-        )
-          throw new DotenvError(
-            `Unsupported escape "\\${next}" on line ${line + 1}, column ${col + 1} in the double-quoted value for ${name}; ${escapeHelp}.`,
-          );
-        // As in the CLI, `\$` before a variable reference (`\$NAME`,
-        // `\${NAME}`) is expansion syntax and stays in the Value as written;
-        // before anything else it means a plain `$`.
-        chunks.push(
-          next === "n"
-            ? "\n"
-            : next === "r"
-              ? "\r"
-              : next === "t"
-                ? "\t"
-                : next === "$" && startsReference(text, col + 1)
-                  ? "\\$"
-                  : next,
-        );
+        if (next === undefined) {
+          chunks.push(ch);
+          col += 1;
+          continue;
+        }
+        const decoded = Object.hasOwn(DECODED_ESCAPES, next)
+          ? DECODED_ESCAPES[next]
+          : next === "$" && !startsReference(text, col + 1)
+            ? "$"
+            : undefined;
+        chunks.push(decoded ?? `\\${next}`);
         col += 2;
         continue;
       }

@@ -22,6 +22,9 @@ const SOURCES = [
   'A="$HOME \\` \\" \\n \\t"',
   "A='\\$HOME'",
   "A=\\$HOME",
+  'A="C:\\Users\\me"',
+  'A="^\\d+\\.\\w$"',
+  'A="ends the line \\\nnext"',
 ];
 
 const VALUES = [

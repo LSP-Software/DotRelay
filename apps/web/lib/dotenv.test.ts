@@ -48,6 +48,14 @@ describe("browser dotenv parsing", () => {
     ]);
   });
 
+  test("keeps a backslash that isn't an escape, as in Windows paths", () => {
+    expect(parseDotenv('A="C:\\Users\\me"\nB="^\\d+$"\nC="x\\\ny"')).toEqual([
+      { name: "A", value: "C:\\Users\\me" },
+      { name: "B", value: "^\\d+$" },
+      { name: "C", value: "x\\\ny" },
+    ]);
+  });
+
   test("never interpolates", () => {
     expect(parseDotenv("CMD=$(echo hi)\nREF=$HOME/x\n")).toEqual([
       { name: "CMD", value: "$(echo hi)" },
@@ -69,7 +77,6 @@ describe("browser dotenv parsing", () => {
     expect(() => parseDotenv("VALUE=one\nVALUE=two")).toThrow(
       "VALUE appears twice (again on line 2)",
     );
-    expect(() => parseDotenv('A="x\\qx"')).toThrow("Unsupported escape");
     expect(() => parseDotenv('A="x\nmore')).toThrow("Unterminated");
     expect(() => parseDotenv('A="x" tail')).toThrow("after the closing quote");
     expect(() => parseDotenv("A=x\rB=y")).toThrow("carriage return");
