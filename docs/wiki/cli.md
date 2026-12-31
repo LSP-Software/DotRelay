@@ -34,8 +34,8 @@ irm https://raw.githubusercontent.com/LSP-Software/DotRelay/main/scripts/install
 
 With no stable release yet, the scripts install the newest prerelease (alphas are versions of the
 hosted service). When the install
-directory is not on `PATH`, the script prints the line to add. Re-running a script replaces the
-installed binary. The scripts are served from `main`, not from a release, so a fix to them applies
+directory is not on `PATH`, the script prints the line to add. `install.sh` also warns when another
+`dotrelay` comes first on `PATH`. Re-running a script replaces the installed binary. The scripts are served from `main`, not from a release, so a fix to them applies
 to every version they install.
 
 `npm install -g @dotrelay/cli` installs the same binary. The selector package is small; npm also
@@ -279,7 +279,10 @@ push; the server removes any others within 24 hours.
 A line that still matches the baseline never undoes a teammate's change. If the Environment
 deleted a Variable since the baseline, an unchanged line lets the deletion stand, and an edited
 line pauses as a conflict. The same holds when a teammate deleted the Variable and then added a
-new one under the same name. A file with no recorded baseline (a new machine, cleared state, or a
+new one under the same name. A successful push does not move the baseline, so a line also pauses as
+a conflict when publishing it would undo a change, deletion or rename another Device made after the
+baseline, including to a Variable this file added or edited in an earlier push. To make such a
+change on purpose, run `dotrelay pull` first or choose keep local. A file with no recorded baseline (a new machine, cleared state, or a
 path spelled differently) prints a notice that each differing Value in it will replace the
 remote one, and suggests `dotrelay pull` first. Under `--no-input` that push is refused when it
 would replace or remove an existing Value, until the file is pulled or `--force` is passed;
@@ -465,7 +468,8 @@ of it. A pulled file is still data for a dotenv loader: do not `source` it in a 
 expand references in double-quoted Values; use `dotrelay run` to start a command with the Values.
 Inside double quotes `\n`, `\r`, `\t`, `\\`, `\"`, and `` \` `` are decoded, and so is `\$`
 before anything that is not a reference, since every reader takes it as a plain `$`. Any other
-backslash sequence, such as `"C:\Users"`, is kept as written. Parse errors name the file.
+backslash sequence, such as `"C:\Users"`, is kept as written. Parse errors name the file. `push`,
+`init` and `diff` refuse a file that isn't UTF-8, such as one Windows PowerShell wrote with `>`.
 
 `run [--environment <label>] -- <command> [<argument>…]` decrypts the Environment in memory and
 starts the command with the Values as environment variables. Nothing is written to disk. Values

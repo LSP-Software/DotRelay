@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   type BaselineConflict,
+  type BaselineReconciliation,
   type BaselineResolution,
   changedVariableIdsSinceBaseline,
   type DecodedVariable,
@@ -20,7 +21,11 @@ import {
   type SyncPageWire,
   withResolvedConflicts,
 } from "@dotrelay/client";
-import { generateEncryptionKeyPair } from "@dotrelay/contracts";
+import {
+  bytesToUuid,
+  generateEncryptionKeyPair,
+  parseProtocolObject,
+} from "@dotrelay/contracts";
 import { listEnvironments, listTeams } from "./admin";
 import type { ParsedArguments } from "./args";
 import {
@@ -138,6 +143,146 @@ const liveVariablesByName = (
   return indexed;
 };
 
+type HistoryAnchor = Pick<
+  PublicationReconciliation,
+  "baselineRevisionId" | "emptyAnchor"
+>;
+
+/**
+ * The Variables another Device was the last to change, delete or rename in
+ * the Revisions after a file's baseline. A publication never moves the
+ * baseline, so comparing it with the head alone misses a change to what this
+ * Device published in between.
+ */
+const lastChangedElsewhere = (
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+  anchor: HistoryAnchor,
+): ReadonlySet<string> => {
+  const snapshots = synced.workflow.session.revisionSnapshots();
+  const elsewhere = new Set<string>();
+  let previous: ReadonlyMap<string, DecodedVariable> = new Map();
+  let afterBaseline = anchor.emptyAnchor;
+  for (const revision of synced.page.revisions) {
+    const snapshot = snapshots.get(revision.id);
+    if (!snapshot) continue;
+    const current = new Map(
+      snapshot
+        .filter((variable) => !variable.tombstone)
+        .map((variable) => [variable.id, variable]),
+    );
+    if (afterBaseline) {
+      const signed = revision.objects.find((object) =>
+        sameHash(object.digest, revision.digest),
+      );
+      const device = signed
+        ? parseProtocolObject(signed.canonicalBytes).get(23)
+        : undefined;
+      const own =
+        device instanceof Uint8Array &&
+        bytesToUuid(device) === synced.workflow.deviceId;
+      for (const id of new Set([...previous.keys(), ...current.keys()])) {
+        const before = previous.get(id);
+        const after = current.get(id);
+        if (
+          before?.name === after?.name &&
+          before?.value === after?.value &&
+          before?.ownership === after?.ownership
+        )
+          continue;
+        if (own) elsewhere.delete(id);
+        else elsewhere.add(id);
+      }
+    }
+    previous = current;
+    if (revision.id === anchor.baselineRevisionId) afterBaseline = true;
+  }
+  return elsewhere;
+};
+
+/**
+ * Names that were in use after a file's baseline until another Device deleted
+ * or renamed their Variable. A line with such a name stands for that Variable,
+ * not for a new one.
+ */
+export const namesRemovedElsewhere = (
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+  anchor: HistoryAnchor,
+): ReadonlyMap<string, DecodedVariable> => {
+  const elsewhere = lastChangedElsewhere(synced, anchor);
+  const snapshots = synced.workflow.session.revisionSnapshots();
+  const holders = new Map<string, DecodedVariable>();
+  let afterBaseline = anchor.emptyAnchor;
+  for (const revision of synced.page.revisions) {
+    if (afterBaseline)
+      for (const variable of snapshots.get(revision.id) ?? [])
+        if (!variable.tombstone) holders.set(variable.name, variable);
+    if (revision.id === anchor.baselineRevisionId) afterBaseline = true;
+  }
+  const live = liveVariablesByName(synced.variables);
+  return new Map(
+    [...holders].filter(
+      ([name, variable]) => !live.has(name) && elsewhere.has(variable.id),
+    ),
+  );
+};
+
+/**
+ * Turns an edit that would undo another Device's later change into a
+ * conflict. Another member's private Value is left to the review, which
+ * already asks before it is replaced.
+ */
+const withConflictsElsewhere = (
+  outcome: BaselineReconciliation,
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+  reconciliation: PublicationReconciliation,
+): BaselineReconciliation => {
+  const elsewhere = lastChangedElsewhere(synced, reconciliation);
+  const baseline = new Map(
+    reconciliation.baseline.map((variable) => [variable.id, variable]),
+  );
+  const remote = new Map(
+    synced.variables.map((variable) => [variable.id, variable]),
+  );
+  const merged: BaselineReconciliation["merged"][number][] = [];
+  const conflicts = [...outcome.conflicts];
+  for (const variable of outcome.merged) {
+    const current = remote.get(variable.id) ?? null;
+    const live = current !== null && !current.tombstone;
+    if (
+      !variable.hasDraftChange ||
+      !elsewhere.has(variable.id) ||
+      (live && isUndisclosedUserDefinedValue(current))
+    ) {
+      merged.push(variable);
+      continue;
+    }
+    const { hasDraftChange: _, ...local } = variable;
+    conflicts.push(
+      Object.freeze({
+        key: variable.id,
+        name: variable.name,
+        kinds: Object.freeze([
+          live && !variable.tombstone
+            ? current.name === variable.name
+              ? ("value" as const)
+              : ("name" as const)
+            : ("deletion" as const),
+        ]),
+        choices: Object.freeze(["local" as const, "remote" as const]),
+        otherUserOwned: false,
+        remoteUnreadable: false,
+        base: baseline.get(variable.id) ?? null,
+        local: Object.freeze(local),
+        remote: current,
+      }),
+    );
+  }
+  return Object.freeze({
+    merged: Object.freeze(merged),
+    conflicts: Object.freeze(conflicts),
+  });
+};
+
 /**
  * Builds the Draft from a dotenv file. The file derives from the
  * Publication Baseline, so a name the baseline knew keeps the baseline's
@@ -150,6 +295,7 @@ export const variablesFromDotenv = (
   entries: readonly ClassifiedDotenvEntry[],
   existing: readonly DecodedVariable[],
   baseline: readonly DecodedVariable[] = [],
+  removedElsewhere: ReadonlyMap<string, DecodedVariable> = new Map(),
 ): readonly DecodedVariable[] => {
   const used = new Set<string>();
   const anchoredByName = liveVariablesByName(baseline);
@@ -157,14 +303,29 @@ export const variablesFromDotenv = (
   const remoteById = new Map(
     existing.map((variable) => [variable.id, variable]),
   );
+  // Variables a line of the file already names, under their current name.
+  const namedIds = new Set(
+    entries.flatMap(
+      (entry) =>
+        (anchoredByName.get(entry.name) ?? remoteByName.get(entry.name))?.id ??
+        [],
+    ),
+  );
   const variables = entries.map((entry) => {
     const anchored = anchoredByName.get(entry.name);
-    const prior = anchored ?? remoteByName.get(entry.name);
+    // Taking the removed Variable's id makes this line an edit of it, which
+    // reconciliation stops; a new id would bring the name back unnoticed.
+    const removed = removedElsewhere.get(entry.name);
+    const prior =
+      anchored ??
+      remoteByName.get(entry.name) ??
+      (removed && !namedIds.has(removed.id) ? removed : undefined);
     const sameRemote = prior ? remoteById.get(prior.id) : undefined;
     // A file cannot express a description or the required flag, so those
     // follow the Environment wherever the same Variable is still live.
     const definition = sameRemote && !sameRemote.tombstone ? sameRemote : prior;
-    const ownershipSource = remoteByName.get(entry.name) ?? prior;
+    const ownershipSource =
+      remoteByName.get(entry.name) ?? (prior === removed ? undefined : prior);
     const ownership =
       entry.classification === "shared"
         ? ("SHARED_VALUE" as const)
@@ -173,6 +334,7 @@ export const variablesFromDotenv = (
       throw new CliInvocationError(
         `${entry.name} already exists as ${ownershipSource.ownership === "SHARED_VALUE" ? "a Team" : "an Only me"} variable, so it can't be published as ${ownership === "SHARED_VALUE" ? "a Team" : "an Only me"} one`,
       );
+    if (prior) used.add(prior.id);
     const variable = {
       id: prior?.id ?? crypto.randomUUID(),
       name: entry.name,
@@ -784,7 +946,7 @@ export const publish = async (
         {},
         "baseline_unverifiable",
       );
-    const outcome = reconcilePublicationBaseline({
+    const reconciled = reconcilePublicationBaseline({
       baseline: reconciliation.baseline,
       draft: reconciliation.draft,
       remote: synced.variables,
@@ -795,6 +957,7 @@ export const publish = async (
       ),
       actorUserId: reconciliation.actorUserId,
     });
+    const outcome = withConflictsElsewhere(reconciled, synced, reconciliation);
     const choices = await resolveConflicts(options, parsed, outcome.conflicts);
     draftVariables = withResolvedConflicts(outcome, choices);
   } else

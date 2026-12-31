@@ -65,7 +65,16 @@ export const planDotenvImport = (
         variableId: live.id,
       };
     }
-    if (variables.some((variable) => variable.name === entry.name))
+    // Only a delete still in the draft can be undone. One that was already
+    // published leaves the name free, as the Add variable dialog treats it.
+    if (
+      variables.some(
+        (variable) =>
+          variable.tombstone &&
+          variable.hasDraftChange &&
+          variable.name === entry.name,
+      )
+    )
       return {
         kind: "blocked",
         name: entry.name,

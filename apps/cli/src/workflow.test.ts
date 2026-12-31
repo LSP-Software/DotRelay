@@ -53,6 +53,7 @@ import {
   uuidToBytes,
 } from "@dotrelay/contracts";
 import type { StrictJsonClient } from "./admin";
+import { writePublicationBaseline } from "./baseline-store";
 import { createSessionStore } from "./auth";
 import type { CredentialStore } from "./credentials";
 import { CliError, EXIT_CODES } from "./errors";
@@ -4692,6 +4693,7 @@ describe("protected CLI workflows", () => {
       code: "account_key_unlock_failed",
       exitCode: 6,
     });
+    expect(String(diagnostic.detail)).toContain(profile.pin.origin);
   });
 
   test("clean-install recovery maps malformed and wrong codes to stable CLI errors", async () => {
@@ -4759,6 +4761,10 @@ describe("protected CLI workflows", () => {
         category: scenario === "malformed" ? "invocation" : "authentication",
         exitCode: scenario === "malformed" ? 2 : 6,
       });
+      if (scenario !== "malformed")
+        expect(String(JSON.parse(result.stderr).detail)).toContain(
+          profile.pin.origin,
+        );
       expect(recoveryWrites).toBe(0);
     }
   });
@@ -8130,7 +8136,12 @@ describe("publication baseline reconciliation", () => {
       readonly hasDraftChange: boolean;
       readonly tombstone?: boolean;
     }>[],
+    /** Signs the last Revision as another Device of this account. */
+    peer?: Awaited<ReturnType<typeof generateSigningKeyPair>>,
+    /** Changes for a third Revision; this Device then signs the second. */
+    third?: typeof second,
   ) => {
+    const peerId = "bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc";
     const bootstrap = await createDeviceBootstrap({
       pin: profile.pin,
       userId: ids.user,
@@ -8179,10 +8190,6 @@ describe("publication baseline reconciliation", () => {
       ids.environment,
       new Uint8Array(48),
     );
-    const firstObject = first.stagedObjects.find(
-      (object) => object.objectId === first.request.revision.protocolObjectId,
-    );
-    if (!firstObject) throw new Error("revision object is missing");
     const chainedVariables = new Map<
       string,
       {
@@ -8209,31 +8216,40 @@ describe("publication baseline reconciliation", () => {
         },
       ],
     ]);
-    for (const variable of second)
-      chainedVariables.set(variable.id, {
-        id: variable.id,
-        name: variable.name,
-        description: "",
-        ownership: "SHARED_VALUE",
-        value: variable.value,
-        required: true,
-        hasDraftChange: variable.hasDraftChange,
-        ...(variable.tombstone ? { tombstone: true } : {}),
-      });
-    const chained = await createPublicationArtifacts(
-      [...chainedVariables.values()],
-      {
-        ...baseContext,
-        expectedHeadId: first.request.revision.id,
-        expectedHeadHash: await sha384(firstObject.bytes),
-        mutation: "MANIFEST_UPDATE",
-      },
-    );
-    const secondWire = await revisionWireFor(
-      chained,
-      first.request.revision.id,
-      firstWire.digest,
-    );
+    const chain = async (
+      changes: typeof second,
+      parent: Awaited<ReturnType<typeof revisionWireFor>>,
+      signer: typeof peer,
+    ) => {
+      for (const [id, variable] of chainedVariables)
+        chainedVariables.set(id, { ...variable, hasDraftChange: false });
+      for (const variable of changes)
+        chainedVariables.set(variable.id, {
+          id: variable.id,
+          name: variable.name,
+          description: "",
+          ownership: "SHARED_VALUE",
+          value: variable.value,
+          required: true,
+          hasDraftChange: variable.hasDraftChange,
+          ...(variable.tombstone ? { tombstone: true } : {}),
+        });
+      const chained = await createPublicationArtifacts(
+        [...chainedVariables.values()],
+        {
+          ...baseContext,
+          ...(signer
+            ? { actorDeviceId: peerId, signingPrivateKey: signer.privateKey }
+            : {}),
+          expectedHeadId: parent.id,
+          expectedHeadHash: parent.digest,
+          mutation: "MANIFEST_UPDATE",
+        },
+      );
+      return revisionWireFor(chained, parent.id, parent.digest);
+    };
+    const secondWire = await chain(second, firstWire, third ? undefined : peer);
+    const thirdWire = third ? await chain(third, secondWire, peer) : null;
     const runtime = await setup({
       bootstrap,
       signingTrustKeys: [
@@ -8241,8 +8257,26 @@ describe("publication baseline reconciliation", () => {
       ],
       epochGrant: await sealEpochGrant(bootstrap, heldKey),
       revisions: [firstWire],
+      ...(peer
+        ? {
+            accountMasterKey: generateAccountMasterKey(),
+            signingTrustDevices: [
+              {
+                signingPublicKey: bytesToHex(
+                  await rawSigningPublicKey(peer.publicKey),
+                ),
+                deviceId: peerId,
+                userId: ids.user,
+                deviceActiveFromMs: 0,
+                deviceActiveUntilMs: null,
+                memberSinceMs: 0,
+                memberUntilMs: null,
+              },
+            ],
+          }
+        : {}),
     });
-    return { runtime, firstWire, secondWire };
+    return { runtime, firstWire, secondWire, thirdWire };
   };
 
   test("a pulled baseline keeps a teammate's addition when pushing an unrelated edit", async () => {
@@ -8497,6 +8531,230 @@ describe("publication baseline reconciliation", () => {
     ).toBe(baselineBefore);
     expect(pushed.stderr).not.toContain("two");
     expect(pushed.stderr).not.toContain("three");
+  });
+
+  const token = (value: string | null) => ({
+    id: apiToken,
+    name: "API_TOKEN",
+    value,
+    hasDraftChange: true,
+    ...(value === null ? { tombstone: true } : {}),
+  });
+
+  // Pushes a file from a baseline before the last Revisions. A first push
+  // records an empty Environment as the baseline, so the names it added are
+  // in no baseline when the file is pushed again; a pull records a Revision.
+  const pushAgain = async (
+    source: string,
+    history: Readonly<{
+      readonly second: string | null;
+      readonly third?: string | null;
+      readonly teammate: boolean;
+    }>,
+    baseline: "empty" | "first" | "head" = "empty",
+    answers?: (question: string) => string,
+  ) => {
+    const { runtime, firstWire, secondWire, thirdWire } = await seededRuntime(
+      [token(history.second)],
+      history.teammate ? await generateSigningKeyPair() : undefined,
+      history.third === undefined ? undefined : [token(history.third)],
+    );
+    const head = thirdWire ?? secondWire;
+    const input = `${runtime.stateDirectory}/first.env`;
+    const anchor = baseline === "first" ? firstWire : head;
+    await writePublicationBaseline(runtime.stateDirectory, {
+      environmentId: ids.environment,
+      inputPath: input,
+      revisionId: baseline === "empty" ? ids.environment : anchor.id,
+      headHash:
+        baseline === "empty" ? "0".repeat(96) : bytesToHex(anchor.digest),
+    });
+    await Bun.write(input, source);
+    let finalized = 0;
+    const scripted = scriptSyncPage(runtime, {
+      environmentId: ids.environment,
+      trustedRevisionId: ids.environment,
+      trustedRevisionHash: new Uint8Array(48),
+      currentHeadId: head.id,
+      currentHeadHash: head.digest,
+      projectEpoch: 1n,
+      revisions: [firstWire, secondWire, ...(thirdWire ? [thirdWire] : [])],
+      nextCursor: null,
+    });
+    const pushed = await run(
+      [
+        "push",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--from",
+        input,
+        "--classify",
+        "API_TOKEN=shared",
+        "--classify",
+        "ADDED=shared",
+        ...(answers ? [] : ["--no-input"]),
+        "--json",
+      ],
+      {
+        ...runtime,
+        gitTrackingProbe: gitOutside,
+        ...(answers
+          ? { prompt: async (question: string) => answers(question) }
+          : {}),
+        fetch: async (target, init) => {
+          const request = new Request(target as never, init);
+          if (new URL(request.url).pathname.endsWith("/finalize"))
+            finalized += 1;
+          return scripted(target, init);
+        },
+      },
+    );
+    return { pushed, finalized };
+  };
+
+  for (const { made, history, baseline } of [
+    { made: "a deletion", history: { second: null }, baseline: "empty" },
+    {
+      made: "a change back to the pulled Value",
+      history: { second: "mine", third: "one" },
+      baseline: "first",
+    },
+  ] as const)
+    test(`pushing a file again doesn't undo ${made} made elsewhere`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\nADDED=1\n",
+        { ...history, teammate: true },
+        baseline,
+      );
+      expect(finalized).toBe(0);
+      const diagnostic = JSON.parse(pushed.stderr);
+      expect(diagnostic.code).toBe("variable_conflict");
+      expect(String(diagnostic.detail)).toContain("API_TOKEN");
+    });
+
+  for (const { choice, lanes } of [
+    { choice: "local", lanes: 4 },
+    { choice: "remote", lanes: 2 },
+  ])
+    test(`keeping the ${choice} side of a deletion made elsewhere publishes that choice`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\nADDED=1\n",
+        { second: null, teammate: true },
+        "empty",
+        (question) => (question.includes("API_TOKEN") ? choice : "y"),
+      );
+      expect(finalized).toBe(1);
+      // ADDED is new either way; API_TOKEN comes back only when asked for.
+      expect(JSON.parse(pushed.stdout)).toMatchObject({ lanes });
+    });
+
+  for (const { name, history } of [
+    { name: "restores a Value", history: { second: "mine", third: "one" } },
+    { name: "adds a deleted name", history: { second: "mine", third: null } },
+  ] as const)
+    test(`a file pulled after a teammate's change ${name} on purpose`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\n",
+        { ...history, teammate: true },
+        "head",
+      );
+      expect(pushed.stderr).toBe("");
+      expect(finalized).toBe(1);
+    });
+
+  for (const baseline of ["empty", "first"] as const)
+    test(`pushing an unchanged file again has nothing to publish (${baseline} baseline)`, async () => {
+      const { pushed, finalized } = await pushAgain(
+        "API_TOKEN=mine\n",
+        { second: "mine", teammate: false },
+        baseline,
+      );
+      expect(pushed.stderr).toBe("");
+      expect(JSON.parse(pushed.stdout).message).toContain("up to date");
+      expect(finalized).toBe(0);
+    });
+
+  test("pushing a file again doesn't undo a change made elsewhere since the first push", async () => {
+    const { pushed, finalized } = await pushAgain("API_TOKEN=one\nADDED=1\n", {
+      second: "newer",
+      teammate: true,
+    });
+    expect(finalized).toBe(0);
+    const diagnostic = JSON.parse(pushed.stderr);
+    expect(diagnostic.category).toBe("conflict");
+    expect(String(diagnostic.detail)).toContain("API_TOKEN");
+  });
+
+  test("pushing a file again publishes this Device's own later edit", async () => {
+    const { pushed, finalized } = await pushAgain("API_TOKEN=edited\n", {
+      second: "newer",
+      teammate: false,
+    });
+    expect(pushed.stderr).toBe("");
+    expect(finalized).toBe(1);
+  });
+
+  test("a push after an unconfirmed one still publishes its own changes", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/dotenv`;
+    const push = (offline: boolean) =>
+      run(
+        [
+          "push",
+          "--profile",
+          "relay",
+          "--environment",
+          ids.environment,
+          "--from",
+          input,
+          "--classify",
+          "ADDED=shared",
+          "--no-input",
+          "--json",
+        ],
+        {
+          ...runtime,
+          gitTrackingProbe: gitOutside,
+          fetch: async (target, init) => {
+            const request = new Request(target as never, init);
+            const { pathname } = new URL(request.url);
+            if (pathname.endsWith("/finalize")) {
+              if (offline) throw new TypeError("connection lost");
+              finalized.push(await request.clone().text());
+            }
+            return runtime.fetch(request);
+          },
+        },
+      );
+    const finalized: string[] = [];
+    const pulled = await run(
+      [
+        "pull",
+        "--profile",
+        "relay",
+        "--environment",
+        ids.environment,
+        "--output",
+        input,
+        "--no-input",
+        "--json",
+      ],
+      { ...runtime, gitTrackingProbe: gitOutside },
+    );
+    expect(pulled.exitCode).toBe(0);
+    await Bun.write(input, "API_TOKEN=two\n");
+    const lost = await push(true);
+    expect(JSON.parse(lost.stderr).code).toBe("publication_uncertain");
+    await Bun.write(input, "API_TOKEN=two\nADDED=1\n");
+    const pushed = await push(false);
+    expect(pushed.stderr).toBe("");
+    // The earlier publication is settled first, then this one goes out.
+    expect(JSON.parse(pushed.stdout)).toMatchObject({ message: "Published" });
+    expect(new Set(finalized).size).toBe(2);
+    const unchanged = await push(false);
+    expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
   });
 
   // A later Revision the sync never serves; only the first one is live.
@@ -8835,6 +9093,45 @@ describe("publication baseline reconciliation", () => {
     expect(diagnostic.code).toBe("input_read_failed");
     expect(String(diagnostic.detail)).toContain(input);
     expect(String(diagnostic.detail)).toContain("--from");
+  });
+
+  test("push refuses a file that isn't UTF-8 instead of guessing at Values", async () => {
+    const { runtime } = await seededRuntime(unrelatedLater);
+    const input = `${runtime.stateDirectory}/encoded.env`;
+    for (const [bytes, encoding] of [
+      // What PowerShell 5.1 writes for `"A=1" > .env`.
+      [
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from("A=1\r\n", "utf16le"),
+        ]),
+        "UTF-16",
+      ],
+      [Buffer.from("PASSWORD=caf\xe9!\n", "latin1"), "UTF-8"],
+    ] as const) {
+      await Bun.write(input, bytes);
+      const pushed = await run(
+        [
+          "push",
+          "--profile",
+          "relay",
+          "--environment",
+          ids.environment,
+          "--from",
+          input,
+          "--no-input",
+          "--force",
+          "--json",
+        ],
+        { ...runtime, gitTrackingProbe: gitOutside },
+      );
+      expect(pushed.exitCode).not.toBe(0);
+      const diagnostic = JSON.parse(pushed.stderr);
+      expect(diagnostic.code).toBe("input_not_utf8");
+      expect(String(diagnostic.detail)).toContain(input);
+      expect(String(diagnostic.detail)).toContain(encoding);
+      expect(pushed.stderr).not.toContain("caf");
+    }
   });
 
   test("pull --force keeps unpushed local edits unless --discard-local is given", async () => {

@@ -83,17 +83,17 @@ export const resolveEnvironmentSelection = (
 const parseGitHubRemote = (
   remote: GitRemote,
 ): Readonly<{ owner: string; name: string }> | null => {
-  let path: string;
-  if (remote.url.startsWith("git@github.com:"))
-    path = remote.url.slice("git@github.com:".length);
-  else {
+  let path = /^[^@:/]+@github\.com:(.*)$/i.exec(remote.url)?.[1];
+  if (path === undefined) {
     let url: URL;
     try {
       url = new URL(remote.url);
     } catch {
       return null;
     }
-    if (url.hostname.toLowerCase() !== "github.com") return null;
+    // ssh.github.com is GitHub's SSH over port 443.
+    if (!["github.com", "ssh.github.com"].includes(url.hostname.toLowerCase()))
+      return null;
     path = url.pathname;
   }
   const parts = path

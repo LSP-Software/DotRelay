@@ -428,6 +428,11 @@ export const readRecoveryCode = async (
   });
 };
 
+// Each server has its own accounts and codes, so a right code tried on the
+// wrong server looks like a wrong code unless the message names the server.
+const recoveryCodeRefused = (options: WorkflowOptions): string =>
+  `That recovery code didn't open your account key on ${options.profile.pin.origin}. Check the code and try again. If you saved the code on another server, switch to it first with dotrelay setup <address>.`;
+
 export const recoverAccountKey = async (
   options: WorkflowOptions,
   input: Readonly<{
@@ -512,7 +517,7 @@ export const recoverAccountKey = async (
     } catch {
       throw new CliError(
         "authentication",
-        "That recovery code didn't open your account key. Check the code and try again. If it's an older code, replace it first with dotrelay device backup on a device you already use.",
+        `${recoveryCodeRefused(options)} If it's an older code, replace it first with dotrelay device backup on a device you already use.`,
         {},
         "account_key_unlock_failed",
       );
@@ -611,7 +616,7 @@ export const recoverAccountKey = async (
     } catch {
       throw new CliError(
         "authentication",
-        "That recovery code didn't open your account key. Check the code and try again.",
+        recoveryCodeRefused(options),
         {},
         "account_key_unlock_failed",
       );

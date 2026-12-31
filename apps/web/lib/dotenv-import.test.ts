@@ -59,6 +59,13 @@ describe("planDotenvImport", () => {
     ]);
   });
 
+  test("a name deleted in an earlier publish can be added again", () => {
+    const published = [variable("GONE", null, { tombstone: true })];
+    expect(
+      planDotenvImport([{ name: "GONE", value: "back" }], published, owner),
+    ).toEqual([{ kind: "add", name: "GONE", value: "back" }]);
+  });
+
   test("a member can only update values they provided", () => {
     const plan = planDotenvImport(entries, current, member);
     expect(plan.find((action) => action.name === "CHANGED")?.kind).toBe(

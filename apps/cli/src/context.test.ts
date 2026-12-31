@@ -29,6 +29,27 @@ describe("repository and worktree context", () => {
     });
   });
 
+  test("reads GitHub's other SSH addresses", () => {
+    for (const url of [
+      // SSH over the HTTPS port, for networks that block port 22.
+      "ssh://git@ssh.github.com:443/LSP-Software/DotRelay.git",
+      // An organization that signs members in with SSH certificates.
+      "org-1234@github.com:LSP-Software/DotRelay.git",
+    ])
+      expect(detectGitHubRepository([{ name: "origin", url }])).toMatchObject({
+        owner: "LSP-Software",
+        name: "DotRelay",
+      });
+    for (const url of [
+      "ssh://git@ssh.github.com.evil.example/one/project.git",
+      "git@evil.example:github.com:one/project.git",
+      "git@notgithub.com:one/project.git",
+    ])
+      expect(() => detectGitHubRepository([{ name: "origin", url }])).toThrow(
+        "point at GitHub",
+      );
+  });
+
   test("fails when remotes identify different repositories", () => {
     expect(() =>
       detectGitHubRepository([
