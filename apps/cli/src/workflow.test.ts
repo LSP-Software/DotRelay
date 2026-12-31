@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { PassThrough, Writable } from "node:stream";
 import {
@@ -57,6 +57,10 @@ import {
 } from "./workflow-account-key";
 import { loadAccountTrustPins } from "./workflow-account-trust";
 import { missingProjectKeyNotice } from "./workflow-session";
+
+// Each run has a directory of its own, so two runs of this file at once can't
+// read or delete each other's state.
+const runDirectory = `${import.meta.dir}/.tmp-${crypto.randomUUID().slice(0, 8)}`;
 
 const profile = {
   name: "relay",
@@ -488,7 +492,7 @@ const setup = async (
   createdEnvironments: string[];
 }> => {
   const { mkdir } = await import("node:fs/promises");
-  const stateDirectory = `${import.meta.dir}/.tmp-workflow-state-${crypto.randomUUID()}`;
+  const stateDirectory = `${runDirectory}/state-${crypto.randomUUID()}`;
   await mkdir(stateDirectory, { recursive: true });
   const profilePath = `${stateDirectory}/profile.json`;
   await Bun.write(
@@ -752,36 +756,21 @@ const setup = async (
 // R10: the packaged CLI never takes the Recovery Code in argv, so these
 // tests hand it over through a 0600 file, exactly like an automation caller.
 const writeCodeFile = async (code: string, name: string): Promise<string> => {
-  const path = `${import.meta.dir}/.tmp-workflow-code-${name}`;
+  const path = `${runDirectory}/code-${name}`;
   await writeFile(path, code, { mode: 0o600 });
   await chmod(path, 0o600);
   return path;
 };
 
+beforeEach(async () => {
+  await mkdir(runDirectory, { recursive: true });
+});
+
 afterEach(async () => {
   // The in-memory credential store is process-wide, so clear it to keep a
   // stored Account Master Key (or wrapping secret) from leaking across tests.
   resetMemoryCredentialStore();
-  const { readdir, rm, unlink } = await import("node:fs/promises");
-  for (const file of [
-    ".tmp-workflow-input",
-    ".tmp-workflow-input.previous",
-    ".tmp-workflow-output",
-    ".tmp-workflow-output.previous",
-  ])
-    await unlink(`${import.meta.dir}/${file}`).catch(() => undefined);
-  for (const file of await readdir(import.meta.dir))
-    if (
-      file.startsWith(".tmp-workflow-code-") ||
-      file.startsWith(".tmp-workflow-git-") ||
-      file.startsWith(".tmp-workflow-link-") ||
-      file.startsWith(".tmp-workflow-profile-") ||
-      file.startsWith(".tmp-workflow-state-") ||
-      file.startsWith("head-") ||
-      ((file.startsWith("device-") || file.startsWith("enrollment-")) &&
-        file.endsWith(".json"))
-    )
-      await rm(`${import.meta.dir}/${file}`, { recursive: true, force: true });
+  await rm(runDirectory, { recursive: true, force: true });
 });
 
 describe("protected CLI workflows", () => {
@@ -920,7 +909,7 @@ describe("protected CLI workflows", () => {
         projectId: ids.project,
       }),
     );
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const boundaryRequests: string[] = [];
     const admin = {
@@ -1525,7 +1514,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1570,7 +1559,7 @@ describe("protected CLI workflows", () => {
         ),
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://updated\n");
     const pushed = await run(
       [
@@ -1599,7 +1588,7 @@ describe("protected CLI workflows", () => {
     const runtime = await setup({
       finalizeProblem: "authored_at_out_of_range",
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1646,7 +1635,7 @@ describe("protected CLI workflows", () => {
 
   test("stages and finalizes an encrypted genesis publication", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const result = await run(
       [
@@ -1670,7 +1659,7 @@ describe("protected CLI workflows", () => {
 
   test("push into an empty Environment publishes exactly one genesis Revision", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const pushed = await run(
       [
@@ -1714,7 +1703,7 @@ describe("protected CLI workflows", () => {
 
   test("retrying push after a published genesis resolves the head without a second Revision", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const publishArgs = [
       "push",
@@ -1759,7 +1748,7 @@ describe("protected CLI workflows", () => {
 
   test("retrying push with changed content after a published genesis publishes an update against the verified head", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const publishArgs = [
       "push",
@@ -1888,7 +1877,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://seeded\nNEW_TOKEN=fresh\n");
     const initialized = await run(
       [
@@ -1951,8 +1940,8 @@ describe("protected CLI workflows", () => {
 
   test("init persists the Environment it created for later invocations", async () => {
     const runtime = await setup({ withoutBoundaryEnvironment: true });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
-    const contextPath = `${import.meta.dir}/.tmp-workflow-state-context-${crypto.randomUUID()}`;
+    const input = `${runDirectory}/input`;
+    const contextPath = `${runDirectory}/state-context-${crypto.randomUUID()}`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const result = await run(
       [
@@ -1986,7 +1975,7 @@ describe("protected CLI workflows", () => {
 
   test("classifies and confirms genesis publication from the terminal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const terminalInput = new PassThrough();
     const terminalOutput = new PassThrough();
@@ -2024,7 +2013,7 @@ describe("protected CLI workflows", () => {
 
   test("toggles Variable ownership from the classification board", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const terminalInput = new PassThrough();
     const terminalOutput = new PassThrough();
@@ -2058,7 +2047,7 @@ describe("protected CLI workflows", () => {
 
   test("push keeps existing Variable ownership and only classifies new names", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2116,7 +2105,7 @@ describe("protected CLI workflows", () => {
 
   test("push of existing Variables does not require --classify under --no-input", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2156,7 +2145,7 @@ describe("protected CLI workflows", () => {
 
   test("push still requires --classify for new Variables under --no-input", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2196,7 +2185,7 @@ describe("protected CLI workflows", () => {
 
   test("diffs local dotenv names against the Environment without Values", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "KEEP=same\nCHANGED=prev\nGONE=old\n");
     const initialized = await run(
       [
@@ -2252,7 +2241,7 @@ describe("protected CLI workflows", () => {
 
   test("diff human output masks Values until --reveal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "KEEP=same\nCHANGED=prev\nGONE=old\n");
     const initialized = await run(
       [
@@ -2330,7 +2319,7 @@ describe("protected CLI workflows", () => {
         "--environment",
         ids.environment,
         "--from",
-        `${import.meta.dir}/.tmp-workflow-missing`,
+        `${runDirectory}/missing`,
         "--no-input",
         "--json",
       ],
@@ -2360,7 +2349,7 @@ describe("protected CLI workflows", () => {
 
   test("push confirmation describes the changed Variable instead of the live count", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2412,7 +2401,7 @@ describe("protected CLI workflows", () => {
 
   test("push --reveal shows plaintext Values only in that confirmation", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2495,7 +2484,7 @@ describe("protected CLI workflows", () => {
 
   test("a declined or failed publication leaks no Values even with --debug", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     await run(
       [
@@ -2541,7 +2530,7 @@ describe("protected CLI workflows", () => {
 
   test("push confirmation lists added and removed Variables", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2595,7 +2584,7 @@ describe("protected CLI workflows", () => {
 
   test("pull confirmation masks the Values that will replace the local file", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2651,7 +2640,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --reveal shows plaintext Values in the replacement confirmation", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2705,7 +2694,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --stdout --reveal decline leaks no Values through the error", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2751,7 +2740,7 @@ describe("protected CLI workflows", () => {
 
   test("pull reports no changes when the local file already matches", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2800,7 +2789,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input retains a differing existing file without --force", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2856,7 +2845,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input --force replaces the file and retains the prior copy", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -2929,8 +2918,8 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input stays smooth for new files and matching files", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -2990,8 +2979,8 @@ describe("protected CLI workflows", () => {
 
   test("pull warns when a process-control Variable first appears in the file", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(
       input,
       "DATABASE_URL=postgres://secret\nNODE_OPTIONS=--require=./x.js\n",
@@ -3046,8 +3035,8 @@ describe("protected CLI workflows", () => {
 
   test("pull keeps a Value the file single-quoted literal", async () => {
     const runtime = await setup();
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const output = `${runDirectory}/output`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "TOKEN='pa$word'\nREF=${HOME}/x\n");
     const initialized = await run(
       [
@@ -3093,9 +3082,9 @@ describe("protected CLI workflows", () => {
 
   test("pull through a symlinked output names the file it writes", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
-    const target = `${import.meta.dir}/.tmp-workflow-link-target-${crypto.randomUUID()}`;
-    const link = `${import.meta.dir}/.tmp-workflow-link-${crypto.randomUUID()}`;
+    const input = `${runDirectory}/input`;
+    const target = `${runDirectory}/link-target-${crypto.randomUUID()}`;
+    const link = `${runDirectory}/link-${crypto.randomUUID()}`;
     try {
       await Bun.write(input, "DATABASE_URL=postgres://secret\n");
       const initialized = await run(
@@ -3147,7 +3136,7 @@ describe("protected CLI workflows", () => {
 
   test("interactive pull replacement retains a recoverable prior file", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3217,12 +3206,9 @@ describe("protected CLI workflows", () => {
 
   test("pull establishes a repository-local Git exclusion for an untracked output", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const gitDirectory = `${gitRoot}/.git`;
       const output = `${gitRoot}/.env`;
       const probe: GitTrackingProbe = async (path) => {
@@ -3281,17 +3267,14 @@ describe("protected CLI workflows", () => {
 
   test("pull reports an already-established local Git exclusion as present", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
         `${gitRoot}/.git/info/exclude`,
         "/.env\n/..env.*.tmp\n/.env.previous\n/..env.previous.*.tmp\n/.env.previous.1\n/..env.previous.1.*.tmp\n/.env.previous.2\n/..env.previous.2.*.tmp\n",
       );
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
@@ -3335,7 +3318,7 @@ describe("protected CLI workflows", () => {
 
   test("pull refuses a Git-tracked output and offers untrack or an alternate path", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3403,7 +3386,7 @@ describe("protected CLI workflows", () => {
 
   test("pull --no-input --force still refuses a Git-tracked output", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\n");
     const initialized = await run(
       [
@@ -3454,12 +3437,9 @@ describe("protected CLI workflows", () => {
 
   test("pull writes to a Git-ignored output and reports it as present", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       await mkdir(`${gitRoot}/.git/info`, { recursive: true });
       await Bun.write(
@@ -3502,12 +3482,9 @@ describe("protected CLI workflows", () => {
 
   test("pull skips the Git exposure check for output outside a repository", async () => {
     const runtime = await setup();
-    const gitRoot = `${import.meta.dir}/.tmp-workflow-git-${crypto.randomUUID()}`;
+    const gitRoot = `${runDirectory}/git-${crypto.randomUUID()}`;
     try {
-      await seededEnvironment(
-        runtime,
-        `${import.meta.dir}/.tmp-workflow-input`,
-      );
+      await seededEnvironment(runtime, `${runDirectory}/input`);
       const output = `${gitRoot}/.env`;
       const result = await run(
         [
@@ -3539,7 +3516,7 @@ describe("protected CLI workflows", () => {
 
   test("push keeps a Variable this file published before a pull recorded it", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3600,7 +3577,7 @@ describe("protected CLI workflows", () => {
 
   test("push --no-input --force publishes the removal", async () => {
     const runtime = await setup();
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=postgres://secret\nAPI_KEY=tok\n");
     const initialized = await run(
       [
@@ -3762,7 +3739,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=abc123x\n");
     // A hand-written file with no pulled baseline replaces an existing
     // Value, which --no-input approves only with --force.
@@ -3925,7 +3902,7 @@ describe("protected CLI workflows", () => {
         },
       ],
     });
-    const input = `${import.meta.dir}/.tmp-workflow-input`;
+    const input = `${runDirectory}/input`;
     await Bun.write(input, "DATABASE_URL=abc123x\n");
     // A hand-written file with no pulled baseline replaces an existing
     // Value, which --no-input approves only with --force.
@@ -4419,7 +4396,7 @@ describe("protected CLI workflows", () => {
 
   test("completes a Device enrollment from a protected handoff", async () => {
     const runtime = await setup();
-    const requestPath = `${import.meta.dir}/.tmp-enrollment-request`;
+    const requestPath = `${runDirectory}/.tmp-enrollment-request`;
     const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
     const admin: StrictJsonClient = {
       get: runtime.admin.get,
@@ -6515,7 +6492,7 @@ describe("peer grant provisioning during ordinary reads", () => {
         "--environment",
         ids.environment,
         "--output",
-        `${import.meta.dir}/.tmp-workflow-output`,
+        `${runDirectory}/output`,
         "--no-input",
         "--json",
       ],
@@ -6541,7 +6518,7 @@ describe("peer grant provisioning during ordinary reads", () => {
         "--environment",
         ids.environment,
         "--output",
-        `${import.meta.dir}/.tmp-workflow-output`,
+        `${runDirectory}/output`,
         "--no-input",
         "--json",
       ],
@@ -7401,7 +7378,7 @@ describe("pull against an unreadable Manifest", () => {
         sharedValueSecret: laneKey,
       },
     );
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
+    const output = `${runDirectory}/output`;
     await Bun.write(output, "DATABASE_URL=postgres://local\n");
     const runtime = await setup({
       bootstrap,
@@ -7536,7 +7513,7 @@ describe("pull against an unreadable Manifest", () => {
       first.request.revision.id,
       firstWire.digest,
     );
-    const output = `${import.meta.dir}/.tmp-workflow-output`;
+    const output = `${runDirectory}/output`;
     // No local file yet: the first pull exports the verified older Value.
     const runtime = await setup({
       bootstrap,
