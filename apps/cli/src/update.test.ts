@@ -416,6 +416,36 @@ describe.skipIf(process.platform === "win32")("standalone binary", () => {
     );
   });
 
+  test("extracts the Windows zip with Windows' own tar, not one on PATH", async () => {
+    // Git Bash puts GNU tar first on PATH. It takes `C:` for a remote host
+    // and can't read a zip.
+    const archiveName = "dotrelay-v1.1.0-win32-x64.zip";
+    const path = await installed();
+    const registry = releaseFetch({
+      [archiveName]: "zip",
+      SHA256SUMS: `${createHash("sha256").update("zip").digest("hex")}  ${archiveName}\n`,
+    });
+    const commands: string[] = [];
+    const result = await updateCli("1.0.0", {
+      ...standalone(path, registry.fetch),
+      platform: "win32",
+      environment: {
+        SystemRoot: "D:\\Windows",
+        DOTRELAY_DOWNLOAD_BASE: "https://releases.example/DotRelay/releases",
+      },
+      capture: async (command) => {
+        commands.push(command[0] ?? "");
+        const target = command[command.indexOf("-C") + 1];
+        if (command.includes("-xf") && target)
+          await writeFile(join(target, "dotrelay.exe"), "new");
+        return { exitCode: 0, stdout: "1.1.0\n" };
+      },
+    });
+    expect(result.updated).toBe(true);
+    expect(commands[0]).toBe("D:\\Windows\\System32\\tar.exe");
+    expect(await readFile(path, "utf8")).toBe("new");
+  });
+
   test("keeps the old binary when the checksum doesn't match", async () => {
     const { archiveName, archive } = await release("1.1.0");
     const path = await installed();
