@@ -4614,6 +4614,21 @@ describe("protected CLI workflows", () => {
     expect(new Uint8Array(stored as Uint8Array).length).toBe(32);
   });
 
+  test("device recover --no-input names only the channel that works", async () => {
+    const runtime = await setup();
+    const service = accountKeyService(runtime.admin);
+    const recover = await run(
+      ["device", "recover", "--profile", "relay", "--no-input", "--json"],
+      {
+        ...runtime,
+        admin: service.admin,
+        fetch: async () => Response.json({}),
+      },
+    );
+    expect(recover.exitCode).toBe(2);
+    expect(recover.stderr).toContain("leave out --no-input to pipe the code");
+  });
+
   test("device recover rejects a malformed Recovery Code", async () => {
     const runtime = await setup();
     const service = accountKeyService(runtime.admin);

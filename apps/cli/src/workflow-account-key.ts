@@ -435,7 +435,7 @@ export const readRecoveryCode = async (
   if (options.noInput)
     throw new CliError(
       "invocation",
-      "With --no-input, the CLI can't ask for your recovery code. Pass --recovery-code-file <path>, or pipe the code on stdin.",
+      "With --no-input, the CLI can't ask for your recovery code. Pass --recovery-code-file <path>, or leave out --no-input to pipe the code on stdin.",
       {},
       "recovery_code_required",
     );
