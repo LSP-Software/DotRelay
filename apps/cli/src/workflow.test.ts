@@ -4706,6 +4706,7 @@ describe("protected CLI workflows", () => {
             ? { ...boundary, device: { active: false } }
             : service.admin.get(path, fields),
       };
+      // A refused bootstrap may save the new Device's keys, but not leave them.
       let recoveryWrites = 0;
       const originalSave = runtime.deviceStorage.save;
       const result = await run(
@@ -4734,6 +4735,10 @@ describe("protected CLI workflows", () => {
             save: async (bundle) => {
               recoveryWrites++;
               await originalSave(bundle);
+            },
+            remove: async (scope) => {
+              recoveryWrites--;
+              await runtime.deviceStorage.remove(scope);
             },
           },
         },

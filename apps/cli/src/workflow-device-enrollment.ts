@@ -117,14 +117,24 @@ const postBootstrap = async (
     const body = await responseJson(response).catch(() => undefined);
     const code =
       typeof body?.code === "string" ? body.code : "device_enrollment_failed";
-    throw new CliError(
+    throw new BootstrapRefusal(response.status, code);
+  }
+};
+
+class BootstrapRefusal extends CliError {
+  /** A 5xx answer can come after the server saved the Device. */
+  readonly final: boolean;
+
+  constructor(status: number, code: string) {
+    super(
       categoryForProblem(code),
       "The server refused to enroll this device.",
       {},
       code,
     );
+    this.final = status < 500;
   }
-};
+}
 
 type EnrollmentArtifact = Readonly<{
   readonly version: 1;
@@ -225,6 +235,43 @@ const readEnrollmentArtifact = async (
   });
 };
 
+// Whether this installation holds the keys of a Device that is active for
+// the signed-in account.
+const isUsableLocalDevice = async (
+  options: WorkflowOptions,
+  deviceId: string,
+): Promise<boolean> => {
+  // Every request here proves the Device, so a revoked one fails on the
+  // first of them.
+  const admin = createDeviceAdmin(options, deviceId);
+  try {
+    const session = await admin.get("/api/v1/session", [
+      "authenticated",
+      "user",
+    ]);
+    if (!isRecord(session.user))
+      throw new CliError(
+        "authentication",
+        "The server didn't say which user you're signed in as. Run dotrelay login to sign in again.",
+        {},
+        "session_invalid",
+      );
+    await verifyDeviceBundle(
+      options,
+      parseBoundary(
+        await admin.get("/api/v1/workspace/boundary", workspaceBoundaryFields),
+      ),
+      deviceId,
+      "This machine's device isn't active on this server. Run dotrelay device enroll or dotrelay device recover.",
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof CliError && error.code === "device_not_active")
+      return false;
+    throw error;
+  }
+};
+
 export const enrollFirstDevice = async (
   options: WorkflowOptions,
 ): Promise<
@@ -249,50 +296,22 @@ export const enrollFirstDevice = async (
     (await readDeviceId(
       deviceMetadataPath(options.stateDirectory, options.profile.pin),
     ));
-  if (localDeviceId) {
-    // This installation already holds a Device. Claim it only after the
-    // Server Profile confirms it is this session's active Device and the
-    // matching bundle loads from local storage.
-    try {
-      // Every request here proves the recorded Device, so a revoked one
-      // fails on the first of them; that must fall through to enrolling a
-      // replacement too, not stop with "enroll again".
-      const admin = createDeviceAdmin(options, localDeviceId);
-      const session = await admin.get("/api/v1/session", [
-        "authenticated",
-        "user",
-      ]);
-      if (!isRecord(session.user))
-        throw new CliError(
-          "authentication",
-          "The server didn't say which user you're signed in as. Run dotrelay login to sign in again.",
-          {},
-          "session_invalid",
-        );
-      const boundary = parseBoundary(
-        await admin.get("/api/v1/workspace/boundary", workspaceBoundaryFields),
-      );
-      await verifyDeviceBundle(
-        options,
-        boundary,
-        localDeviceId,
-        "This machine's device isn't active on this server. Run dotrelay device enroll or dotrelay device recover.",
-      );
-      return {
-        deviceId: localDeviceId,
-        active: true,
-        existing: true,
-        deviceName: describeCliClient().displayName,
-      };
-    } catch (error) {
-      // The recorded Device is not usable for this session: it was revoked
-      // or replaced, or the Server Profile reports a different Device.
-      // Never claim a remote Device; fall through and enroll this
-      // installation's own replacement Device.
-      if (!(error instanceof CliError && error.code === "device_not_active"))
-        throw error;
-    }
-  }
+  const metadataPath = deviceMetadataPath(
+    options.stateDirectory,
+    options.profile.pin,
+  );
+  const existingDevice = (deviceId: string) => ({
+    deviceId,
+    active: true,
+    existing: true,
+    deviceName: describeCliClient().displayName,
+  });
+  // This installation may already hold a Device. Claim it only after the
+  // Server Profile confirms it is this session's active Device and the
+  // matching bundle loads from local storage. One that was revoked or
+  // belongs to another account falls through to a replacement.
+  if (localDeviceId && (await isUsableLocalDevice(options, localDeviceId)))
+    return existingDevice(localDeviceId);
   const admin =
     options.admin ??
     createStrictJsonClient(options.profile.pin, options.credentials, {
@@ -314,6 +333,12 @@ export const enrollFirstDevice = async (
     pin: options.profile.pin,
     userId,
   });
+  // Saved before the request: if the server creates the Device but its reply
+  // is lost, the next run finds the keys. Without them the account would have
+  // an active Device nobody holds, and no way to add another.
+  const storage = resolveDeviceStorage(options);
+  await storage.save(bootstrap.bundle);
+  await writeDeviceId(metadataPath, options.profile.pin, bootstrap.deviceId);
   await postBootstrap(options, token, {
     operationId: crypto.randomUUID(),
     deviceId: bootstrap.deviceId,
@@ -323,14 +348,18 @@ export const enrollFirstDevice = async (
     ed25519PublicKey: bootstrap.ed25519PublicKey,
     keyId: bootstrap.keyId,
     certificate: bootstrap.certificate.canonicalBytes,
+  }).catch(async (error: unknown) => {
+    if (error instanceof BootstrapRefusal && error.final) {
+      if (localDeviceId && !options.deviceId)
+        await writeDeviceId(metadataPath, options.profile.pin, localDeviceId);
+      else await unlink(metadataPath).catch(() => undefined);
+      await storage.remove({
+        pin: options.profile.pin,
+        deviceId: uuidToBytes(bootstrap.deviceId),
+      });
+    }
+    throw error;
   });
-  const storage = resolveDeviceStorage(options);
-  await storage.save(bootstrap.bundle);
-  await writeDeviceId(
-    deviceMetadataPath(options.stateDirectory, options.profile.pin),
-    options.profile.pin,
-    bootstrap.deviceId,
-  );
   return {
     deviceId: bootstrap.deviceId,
     active: true,
