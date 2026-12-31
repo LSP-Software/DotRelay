@@ -90,7 +90,14 @@ main() {
   say "installed dotrelay ${version} to ${install_dir}/dotrelay"
 
   case ":${PATH:-}:" in
-    *":${install_dir}:"*) ;;
+    *":${install_dir}:"*)
+      active="$(command -v dotrelay || true)"
+      if [ -n "$active" ] && ! [ "$active" -ef "$install_dir/dotrelay" ]; then
+        say ""
+        say "${active} comes first on your PATH, so \`dotrelay\` still runs that copy."
+        say "Remove it, or put ${install_dir} earlier on your PATH."
+      fi
+      ;;
     *)
       say ""
       say "${install_dir} is not on your PATH. Add it to your shell profile"
@@ -121,8 +128,15 @@ valid_tag() {
 detect_platform() {
   case "$(uname -s)" in
     Linux)
-      # The Linux binaries link against glibc.
-      if ldd --version 2>&1 | grep -qi musl || ls /lib/ld-musl-* >/dev/null 2>&1; then
+      # The Linux binaries link against glibc. A glibc system can have musl's
+      # loader too (Debian's musl package), so the loader only counts when ldd
+      # does not name the libc.
+      case "$(ldd --version 2>&1)" in
+        *musl*) musl=yes ;;
+        *GLIBC* | *"GNU libc"* | *"Free Software Foundation"*) musl=no ;;
+        *) if ls /lib/ld-musl-* >/dev/null 2>&1; then musl=yes; else musl=no; fi ;;
+      esac
+      if [ "$musl" = yes ]; then
         fail "this system uses musl libc; DotRelay's Linux binaries need glibc"
       fi
       echo linux

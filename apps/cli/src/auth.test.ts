@@ -494,8 +494,22 @@ describe("CLI verification page launcher", () => {
 
   test("treats a nonzero launcher exit as a failure", async () => {
     await expect(
-      openVerificationPage(url, () => ({ exited: Promise.resolve(1) }), 0),
+      openVerificationPage(
+        url,
+        () => ({ exited: Promise.resolve(1) }),
+        0,
+        "linux",
+      ),
     ).rejects.toThrow("Couldn't open a browser");
+  });
+
+  test("ignores explorer.exe's exit code, which is 1 when it worked", async () => {
+    await openVerificationPage(
+      url,
+      () => ({ exited: Promise.resolve(1) }),
+      50,
+      "win32",
+    );
   });
 
   test("accepts a zero launcher exit", async () => {

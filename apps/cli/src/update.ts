@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, sep, win32 } from "node:path";
 import { CliError } from "./errors";
 import type { FetchFunction } from "./profile";
 
@@ -497,9 +497,18 @@ const replaceStandaloneBinary = async (
     await mkdir(extractDirectory);
     const capture = dependencies.capture ?? defaultCapture;
     // tar ships with macOS, Linux, and Windows 10 and later, where it also
-    // reads zip archives.
+    // reads zip archives. Windows' own copy is named in full: Git Bash puts
+    // GNU tar first on PATH, which can't read a zip or a C:\ path.
+    const tar =
+      platform === "win32"
+        ? win32.join(
+            environment.SystemRoot ?? "C:\\Windows",
+            "System32",
+            "tar.exe",
+          )
+        : "tar";
     const extracted = await capture([
-      "tar",
+      tar,
       "-xf",
       archivePath,
       "-C",

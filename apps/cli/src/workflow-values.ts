@@ -1,4 +1,5 @@
 import { constants } from "node:os";
+import { isatty } from "node:tty";
 import type { DecodedVariable } from "@dotrelay/client";
 import type { ExportFormat, ParsedArguments } from "./args";
 import { bar, GLYPHS } from "./components";
@@ -6,7 +7,11 @@ import { type DotenvEntry, serializeDotenv } from "./dotenv";
 import { refuseProcessControlNames } from "./env-safety";
 import { CliError, sanitizeCliLine } from "./errors";
 import { assertSafeStdout } from "./output";
-import { classifyPullValues, pullVariableNames } from "./pull-values";
+import {
+  classifyPullValues,
+  othersPrivateNote,
+  pullVariableNames,
+} from "./pull-values";
 import type { WorkflowOptions } from "./workflow-core";
 import { paint } from "./ui";
 import { syncWorkflow } from "./workflow-session";
@@ -19,15 +24,15 @@ type Synced = Awaited<ReturnType<typeof syncWorkflow>>;
 // The Values to hand on, or a failure naming the Variables that stop it. A
 // run or export with a Value missing would start a process (or print a
 // configuration) that silently lacks it, so both fail before anything
-// happens, like pull --no-input.
-const completeEntries = (
-  synced: Synced,
+// happens, like pull --no-input. Teammates' private Values aren't this User's
+// to have, so they only get a note, which goes to `notes` and never stdout.
+export const readableEntries = (
+  variables: readonly DecodedVariable[],
+  actorUserId: string | undefined,
   action: string,
+  notes: Readonly<{ write: (text: string) => unknown }>,
 ): readonly DotenvEntry[] => {
-  const groups = classifyPullValues(
-    synced.variables,
-    synced.workflow.publicationContext.actorUserId,
-  );
+  const groups = classifyPullValues(variables, actorUserId);
   if (groups.unreadable.length > 0) {
     const names = pullVariableNames(groups.unreadable);
     throw new CliError(
@@ -52,11 +57,25 @@ const completeEntries = (
       "missing_values",
     );
   }
+  const privateNote = othersPrivateNote(groups.othersPrivate);
+  if (privateNote) notes.write(`${privateNote}\n`);
   return groups.present.map((variable) => ({
     name: variable.name,
     value: variable.value ?? "",
   }));
 };
+
+const completeEntries = (
+  options: WorkflowOptions,
+  synced: Synced,
+  action: string,
+): readonly DotenvEntry[] =>
+  readableEntries(
+    synced.variables,
+    synced.workflow.publicationContext.actorUserId,
+    action,
+    options.terminal?.output ?? process.stderr,
+  );
 
 const shellQuote = (value: string): string =>
   `'${value.replaceAll("'", "'\\''")}'`;
@@ -101,7 +120,7 @@ export const exportEnvironment = async (
   const synced = await syncWorkflow(options, parsed);
   return {
     stdout: formatEntries(
-      completeEntries(synced, "printed"),
+      completeEntries(options, synced, "printed"),
       parsed.format ?? "dotenv",
       parsed.allowedEnvironmentNames,
     ),
@@ -186,35 +205,41 @@ const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 // Starts the command with inherited stdio and the given environment. Signals
 // this process receives are passed on so the command decides how to stop;
 // the result is its exit code, or 128 + the signal number when a signal
-// ended it, as a shell reports it.
+// ended it, as a shell reports it. Ctrl-C is the exception: a terminal sends
+// it to the command as well, and many commands take a second one as "stop
+// without cleaning up".
 export const spawnChildProcess: ChildProcessRunner = async (
   argv,
   environment,
 ) => {
-  let child: ReturnType<typeof Bun.spawn>;
-  try {
-    child = Bun.spawn([...argv], {
-      env: { ...environment },
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-  } catch {
-    throw new CliError(
-      "local-io",
-      `couldn't start ${JSON.stringify((argv[0] ?? "").slice(0, 128))}. Check that the command exists and is executable.`,
-      {},
-      "command_start_failed",
-    );
-  }
+  const inTerminal = [0, 1, 2].some((descriptor) => isatty(descriptor));
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  // The handlers go in first: the command can be up, and signalled, before
+  // spawn returns.
   const handlers = FORWARDED_SIGNALS.map((signal) => {
     const handler = () => {
-      child.kill(signal);
+      if (signal === "SIGINT" && inTerminal) return;
+      child?.kill(signal);
     };
     process.on(signal, handler);
     return [signal, handler] as const;
   });
   try {
+    try {
+      child = Bun.spawn([...argv], {
+        env: { ...environment },
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+    } catch {
+      throw new CliError(
+        "local-io",
+        `couldn't start ${JSON.stringify((argv[0] ?? "").slice(0, 128))}. Check that the command exists and is executable.`,
+        {},
+        "command_start_failed",
+      );
+    }
     const exitCode = await child.exited;
     const signal = child.signalCode;
     if (signal) {
@@ -257,7 +282,7 @@ export const runWithEnvironment = async (
   runner: ChildProcessRunner = spawnChildProcess,
 ): Promise<number> => {
   const synced = await syncWorkflow(options, parsed);
-  const entries = completeEntries(synced, "started");
+  const entries = completeEntries(options, synced, "started");
   return runner(
     parsed.positionals,
     childEnvironment(process.env, entries, parsed.allowedEnvironmentNames),

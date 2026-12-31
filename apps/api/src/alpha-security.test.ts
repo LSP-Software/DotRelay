@@ -54,9 +54,12 @@ test("alpha gate checks stable GitHub identity for browser, CLI and old sessions
       expect(JSON.parse(body)).toMatchObject({
         code: "alpha_admission_required",
       });
-      // The answer names neither the allow list nor the caller's account.
-      expect(body).not.toContain("1001");
-      expect(body).not.toContain("2002");
+      // The answer names neither the allow list nor the caller's account. The
+      // random correlation id can contain either number by chance.
+      const { correlationId, ...answer } = JSON.parse(body);
+      expect(correlationId).toBeString();
+      expect(JSON.stringify(answer)).not.toContain("1001");
+      expect(JSON.stringify(answer)).not.toContain("2002");
       expect(body).not.toContain("auth-user");
       expect(response.headers.get("Cache-Control")).toBe("no-store");
       expect(upserts).toBe(0);

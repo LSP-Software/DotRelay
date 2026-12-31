@@ -161,6 +161,9 @@ const VALUE_MAX_BYTES = 1024 * 1024;
 const utf8ByteLength = (value: string): number =>
   new TextEncoder().encode(value).length;
 
+export const valueExceedsLimit = (value: string): boolean =>
+  utf8ByteLength(value) > VALUE_MAX_BYTES;
+
 export const validateVariableDraft = (
   draft: VariableDraft,
   existingVariables: readonly Pick<
@@ -176,10 +179,7 @@ export const validateVariableDraft = (
   if (!draft.ownership) return "Choose who can read the value.";
   if (utf8ByteLength(draft.description) > DESCRIPTION_MAX_BYTES)
     return "Description exceeds the 16 KiB limit.";
-  if (
-    draft.valuePresent !== false &&
-    utf8ByteLength(draft.value) > VALUE_MAX_BYTES
-  )
+  if (draft.valuePresent !== false && valueExceedsLimit(draft.value))
     return "Value exceeds the 1 MiB limit.";
   if (draft.required && draft.valuePresent === false)
     return "A required variable can't be left unset.";
@@ -315,7 +315,7 @@ export const updateVariableValue = (
     throw new Error("cannot update the Value of a tombstone");
   if (variable.required && value === null)
     throw new Error("required Variable cannot have an absent Value");
-  if (value !== null && utf8ByteLength(value) > VALUE_MAX_BYTES)
+  if (value !== null && valueExceedsLimit(value))
     throw new Error("Value exceeds the 1 MiB limit");
   return Object.freeze({ ...variable, value, hasDraftChange: true });
 };

@@ -124,6 +124,7 @@ import {
   updateVariableValue,
   type VerifiedRevision,
   validateVariableDraft,
+  valueExceedsLimit,
   variableHasDraftChange,
   verifiedPageEpochState,
   verifiedParentEpoch,
@@ -625,6 +626,15 @@ export const EnvironmentEditor = ({
   ]);
 
   const updateValue = (id: string, value: string) => {
+    // updateVariableValue throws on a Value this size, and a throw inside the
+    // state update would take the whole editor and its draft down.
+    if (valueExceedsLimit(value)) {
+      const name = variables.find((variable) => variable.id === id)?.name;
+      setPublishMessage(
+        `That value for ${name ?? "the variable"} is over 1 MiB, the most a variable can hold. The earlier value is kept.`,
+      );
+      return;
+    }
     setPublishMessage(null);
     setVariables((current) =>
       current.map((variable) =>

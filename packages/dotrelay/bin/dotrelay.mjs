@@ -5,6 +5,7 @@ import { access, constants, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { isLaunchableExecutable } from "./is-launchable-executable.mjs";
 
@@ -145,17 +146,23 @@ const broken = probes.find((probe) => probe.executable);
 
 if (selected) {
   try {
-    const child = spawn(selected.path, process.argv.slice(2), {
-      stdio: "inherit",
-    });
     // The selector stays alive while the binary runs, so termination
-    // signals sent to it are passed on instead of orphaning the binary.
+    // signals sent to it are passed on instead of orphaning the binary. A
+    // terminal sends Ctrl-C to the binary as well, so that one isn't. The
+    // handlers go in first: the binary can be up, and signalled, before
+    // spawn() returns.
     const forwardedSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
+    const inTerminal = [0, 1, 2].some((descriptor) => isatty(descriptor));
+    let child;
     const forward = (signal) => {
-      if (child.exitCode === null && child.signalCode === null)
+      if (signal === "SIGINT" && inTerminal) return;
+      if (child?.exitCode === null && child.signalCode === null)
         child.kill(signal);
     };
     for (const signal of forwardedSignals) process.on(signal, forward);
+    child = spawn(selected.path, process.argv.slice(2), {
+      stdio: "inherit",
+    });
     child.once("error", () => reportUnlaunchable(selected.path));
     child.once("exit", (code, signal) => {
       for (const forwarded of forwardedSignals) process.off(forwarded, forward);
