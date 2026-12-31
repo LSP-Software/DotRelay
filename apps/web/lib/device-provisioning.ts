@@ -21,6 +21,7 @@ import {
   browserDeviceProof,
   fetchBrowserBoundary,
   fetchDeviceBoundary,
+  isOtherAccountsDevice,
   fetchWithDeviceProof,
 } from "@/lib/device-proof";
 import {
@@ -53,6 +54,9 @@ import {
 export type PendingEnrollment = Readonly<{
   readonly bootstrap: DeviceBootstrap;
   readonly operationId: string;
+  // The id this account's entry held before this attempt, which a refusal
+  // puts back: another tab's setup may still need it.
+  readonly replacedDeviceId: string | null;
 }>;
 
 export type DeviceProvisioningContext = Readonly<{
@@ -130,25 +134,6 @@ export const bootstrapFailureMessage = (
 export const ACCOUNT_EXISTS_MESSAGE =
   "This account is already set up on another device. Enter the recovery code you saved then to unlock this browser.";
 
-// Whether this browser holds the keys of `deviceId` for another account.
-const isOtherAccountsDevice = async (
-  pin: Readonly<{ origin: string; serverProfileId: string }>,
-  deviceId: string | null,
-  userId: string,
-): Promise<boolean> => {
-  if (deviceId === null) return false;
-  try {
-    const bundle = await createBrowserDeviceStorage(pin).load({
-      pin,
-      deviceId: uuidToBytes(deviceId),
-    });
-    return bytesToHex(bundle.userId) !== bytesToHex(uuidToBytes(userId));
-  } catch {
-    // Without its keys the entry is no use to any account.
-    return false;
-  }
-};
-
 export const provisionBrowserDevice = async (
   ctx: DeviceProvisioningContext,
 ): Promise<void> => {
@@ -193,29 +178,35 @@ export const provisionBrowserDevice = async (
         userId: boundary.session.userId,
       }));
     const operationId = pending?.operationId ?? globalThis.crypto.randomUUID();
-    if (!pending)
-      ctx.pendingEnrollment.set(
-        pinKey,
-        Object.freeze({ bootstrap, operationId }),
-      );
     // Save the keys before the server creates the Device. If the reply is
     // lost and the tab closes, the account would otherwise keep a Device
     // whose keys nobody has, and ask for a recovery code that was never
-    // made. A failed save is reported after the request, as before. A Device
-    // id that is already stored may belong to another account that uses this
-    // browser, so it stays, and this one goes in this account's own entry.
+    // made. A failed save is reported after the request, as before.
+    const keysSaved = await createBrowserDeviceStorage(pin)
+      .save(bootstrap.bundle)
+      .then(
+        () => true,
+        () => false,
+      );
+    // A Device id that is already stored may belong to another account that
+    // uses this browser, or to another tab's setup, so it stays, and this one
+    // goes in this account's own entry. Nothing may be awaited between
+    // reading the entries and writing them: two tabs would then both find the
+    // browser unused, and the last one would replace the other's id.
     const userId = boundary.session.userId;
     const stored = readStoredBrowserDeviceId(pin.origin, pin.serverProfileId);
     const entryOwner = stored === null ? undefined : userId;
-    const replaced = readStoredBrowserDeviceId(
-      pin.origin,
-      pin.serverProfileId,
-      entryOwner,
-    );
+    const replacedDeviceId = pending
+      ? pending.replacedDeviceId
+      : readStoredBrowserDeviceId(pin.origin, pin.serverProfileId, entryOwner);
+    if (!pending)
+      ctx.pendingEnrollment.set(
+        pinKey,
+        Object.freeze({ bootstrap, operationId, replacedDeviceId }),
+      );
     let savedEarly = false;
-    if (stored !== bootstrap.deviceId)
+    if (keysSaved && stored !== bootstrap.deviceId)
       try {
-        await createBrowserDeviceStorage(pin).save(bootstrap.bundle);
         writeStoredBrowserDeviceId(
           pin.origin,
           pin.serverProfileId,
@@ -270,7 +261,12 @@ export const provisionBrowserDevice = async (
       if (
         savedEarly &&
         response.status < 500 &&
-        (!pending || code === "state_conflict")
+        (!pending || code === "state_conflict") &&
+        readStoredBrowserDeviceId(
+          pin.origin,
+          pin.serverProfileId,
+          entryOwner,
+        ) === bootstrap.deviceId
       ) {
         removeStoredBrowserDeviceId(
           pin.origin,
@@ -278,11 +274,11 @@ export const provisionBrowserDevice = async (
           bootstrap.deviceId,
           entryOwner,
         );
-        if (replaced !== null && replaced !== bootstrap.deviceId)
+        if (replacedDeviceId !== null)
           writeStoredBrowserDeviceId(
             pin.origin,
             pin.serverProfileId,
-            replaced,
+            replacedDeviceId,
             entryOwner,
           );
       }

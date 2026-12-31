@@ -6,6 +6,7 @@ import {
   sendWithDeviceProof,
   uuidToBytes,
 } from "@dotrelay/client";
+import { bytesToUuid } from "@dotrelay/contracts";
 import {
   fetchWorkspaceBoundary,
   type WorkspaceBoundary,
@@ -216,4 +217,23 @@ export const fetchBrowserBoundary = async (
     boundary ??
     fetchWorkspaceBoundary(profileId, environmentId ? { environmentId } : {})
   );
+};
+
+/** Whether this browser holds the keys of `deviceId` for another account. */
+export const isOtherAccountsDevice = async (
+  pin: Readonly<{ origin: string; serverProfileId: string }>,
+  deviceId: string | null,
+  userId: string,
+): Promise<boolean> => {
+  if (deviceId === null) return false;
+  try {
+    const bundle = await createBrowserDeviceStorage(pin).load({
+      pin,
+      deviceId: uuidToBytes(deviceId),
+    });
+    return bytesToUuid(bundle.userId) !== userId.toLowerCase();
+  } catch {
+    // Without its keys the entry is no use to any account.
+    return false;
+  }
 };

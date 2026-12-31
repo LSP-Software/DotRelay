@@ -327,11 +327,27 @@ test("a refused setup keeps the Device this browser remembered", async () => {
   expect((await setUpBrowser([refused])).stored).toEqual([undefined]);
 });
 
-// A browser that account A already uses, and a server that knows which account
-// each Device belongs to. `setUp` and `open` each act as a fresh page.
-const sharedBrowser = async () => {
-  const { createBrowserDeviceStorage, createDeviceBootstrap } =
-    await import("@dotrelay/client");
+// How the server treats a setup request: it answers, creates the Device but
+// loses the reply, never gets the request, refuses, or behaves like the real
+// one and refuses only an account that already has a Device, with every other
+// reply lost.
+type SetupReply = "answers" | "lost" | "dropped" | "refuses" | "first-only";
+
+// A browser that account A already uses, unless it is new, and a server that
+// knows which account each Device belongs to. `setUp` and `open` each act as
+// a fresh page.
+const sharedBrowser = async (isNew = false) => {
+  const {
+    createAccountKeyWrapper,
+    createBrowserDeviceStorage,
+    createDeviceBootstrap,
+    encodeRecoveryCode,
+    generateAccountMasterKey,
+    generateRecoveryCode,
+    uuidToBytes,
+  } = await import("@dotrelay/client");
+  const { encodeProtocolObject } = await import("@dotrelay/contracts");
+  const { unlockAccount } = await import("./account-recovery");
   const { emptyWorkspaceBoundary } = await import("./workspace-boundary");
   const { browserDeviceIdKey } = await import("./browser-storage");
   const { provisionBrowserDevice } = await import("./device-provisioning");
@@ -356,9 +372,11 @@ const sharedBrowser = async () => {
   const accountC = crypto.randomUUID();
   const own = await createDeviceBootstrap({ pin, userId: accountA });
   await createBrowserDeviceStorage(pin).save(own.bundle);
-  const entries = new Map([
-    [browserDeviceIdKey(pin.origin, pin.serverProfileId), own.deviceId],
-  ]);
+  const entries = new Map(
+    isNew
+      ? []
+      : [[browserDeviceIdKey(pin.origin, pin.serverProfileId), own.deviceId]],
+  );
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: {
@@ -371,7 +389,8 @@ const sharedBrowser = async () => {
   });
   const owners = new Map([[own.deviceId, accountA]]);
   let user = accountC;
-  let reply: "answers" | "lost" | "refuses" = "answers";
+  let reply: SetupReply = "answers";
+  let wrappers: Record<string, string>[] = [];
   let created = "";
   const boundaryFor = (deviceId: string | null) => {
     const empty = emptyWorkspaceBoundary("hosted", {
@@ -402,14 +421,21 @@ const sharedBrowser = async () => {
         : Response.json({ code: "device_not_active" }, { status: 403 });
     }
     if (path.endsWith("/devices/bootstrap")) {
-      if (reply === "refuses")
+      if (reply === "dropped") throw new TypeError("Failed to fetch");
+      if (
+        reply === "refuses" ||
+        (reply === "first-only" && [...owners.values()].includes(user))
+      )
         return Response.json({ code: "state_conflict" }, { status: 409 });
       created = (JSON.parse(String(init?.body)) as { deviceId: string })
         .deviceId;
       owners.set(created, user);
-      if (reply === "lost") throw new TypeError("Failed to fetch");
+      if (reply === "lost" || reply === "first-only")
+        throw new TypeError("Failed to fetch");
       return Response.json({ idempotent: false });
     }
+    if (path.endsWith("/account-keys/wrappers"))
+      return Response.json({ wrappers });
     if (path.startsWith("/api/workspace/boundary"))
       return Response.json(
         boundaryFor(new Headers(init?.headers).get("X-DotRelay-Device-Id")),
@@ -425,7 +451,7 @@ const sharedBrowser = async () => {
     signInAs: (next: string) => {
       user = next;
     },
-    setUp: async (...replies: (typeof reply)[]) => {
+    setUp: async (...replies: SetupReply[]) => {
       const pending = new Map<string, never>();
       for (const next of replies) {
         reply = next;
@@ -450,6 +476,64 @@ const sharedBrowser = async () => {
           onOffline: () => {},
         });
       }
+    },
+    // Unlocks the signed-in account with its recovery code.
+    recover: async (next: SetupReply) => {
+      reply = next;
+      const recoveryCode = generateRecoveryCode();
+      const signer = await createDeviceBootstrap({ pin, userId: user });
+      const wrapper = await createAccountKeyWrapper({
+        serverProfileId: pin.serverProfileId,
+        userId: uuidToBytes(user),
+        deviceId: uuidToBytes(signer.deviceId),
+        userIdentityGeneration: 1,
+        createdAtMs: Date.now(),
+        accountMasterKey: generateAccountMasterKey(),
+        signingPrivateKey: signer.keyMaterial.signingPrivateKey,
+        kind: { type: "recoveryCode", recoveryCode },
+      });
+      wrappers = [
+        {
+          wrapperId: Buffer.from(wrapper.wrapperId).toString("hex"),
+          type: "recovery-code",
+          object: Buffer.from(encodeProtocolObject(wrapper.object)).toString(
+            "base64",
+          ),
+          creatorPublicKey: Buffer.from(signer.ed25519PublicKey).toString(
+            "hex",
+          ),
+          createdAt: new Date(0).toISOString(),
+        },
+      ];
+      let error: string | null = null;
+      await unlockAccount(
+        {
+          actor: null,
+          boundary: boundaryFor(null),
+          wrappers: [],
+          accountMasterKey: {
+            read: () => null,
+            write: () => {},
+            clear: () => {},
+          } as never,
+          passkeyAvailable: false,
+          onRecoveredDevice: async () => {},
+        },
+        "recovery-code",
+        encodeRecoveryCode(recoveryCode),
+        {
+          setBusy: () => {},
+          setMessage: () => {},
+          setError: (message: string | null) => {
+            error = message;
+          },
+          setCode: () => {},
+          clearInputs: () => {},
+          setAccountUnlocked: () => {},
+        },
+        () => {},
+      );
+      return error as string | null;
     },
     // The Device the workspace uses after a reload, or null.
     open: async () => {
@@ -517,4 +601,22 @@ test("a refused setup of a second account leaves nothing behind", async () => {
     await browser.setUp(...replies);
     expect(browser.entries()).toEqual([browser.deviceA]);
   }
+});
+
+for (const isNew of [true, false])
+  test(`two tabs setting up an account in ${isNew ? "a new" : "a shared"} browser keep the Device the server created`, async () => {
+    using browser = await sharedBrowser(isNew);
+    await Promise.all([
+      browser.setUp("first-only"),
+      browser.setUp("first-only"),
+    ]);
+    expect(browser.created()).not.toBe("");
+    expect(await browser.open()).toBe(browser.created());
+  });
+
+test("a refused retry in a second tab keeps the Device the first tab created", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("lost");
+  await browser.setUp("dropped", "refuses");
+  expect(await browser.open()).toBe(browser.created());
 });
