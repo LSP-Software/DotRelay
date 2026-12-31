@@ -4680,6 +4680,7 @@ describe("protected CLI workflows", () => {
       code: "account_key_unlock_failed",
       exitCode: 6,
     });
+    expect(String(diagnostic.detail)).toContain(profile.pin.origin);
   });
 
   test("clean-install recovery maps malformed and wrong codes to stable CLI errors", async () => {
@@ -4747,6 +4748,10 @@ describe("protected CLI workflows", () => {
         category: scenario === "malformed" ? "invocation" : "authentication",
         exitCode: scenario === "malformed" ? 2 : 6,
       });
+      if (scenario !== "malformed")
+        expect(String(JSON.parse(result.stderr).detail)).toContain(
+          profile.pin.origin,
+        );
       expect(recoveryWrites).toBe(0);
     }
   });
