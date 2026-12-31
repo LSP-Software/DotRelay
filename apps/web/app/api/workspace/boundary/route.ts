@@ -127,6 +127,13 @@ const fetchLiveBoundary = async (
       .catch(() => undefined)) as { code?: unknown } | undefined;
     if (problem?.code === DEVICE_PROOF_REFUSED) return DEVICE_PROOF_REFUSED;
   }
+  // A busy or unavailable service hasn't said that the browser has no Device.
+  // Reporting it as online would offer to set up a browser that already is.
+  if (workspaceResponse?.status === 429 || workspaceResponse?.status === 503)
+    return {
+      ...emptyWorkspaceBoundary(profileId, { origin: apiOrigin, session }),
+      profile: profileWithServerProfile,
+    };
   const workspaceBody = workspaceResponse?.ok
     ? ((await workspaceResponse.json().catch(() => undefined)) as
         | {

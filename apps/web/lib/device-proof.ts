@@ -6,7 +6,11 @@ import {
   sendWithDeviceProof,
   uuidToBytes,
 } from "@dotrelay/client";
-import { bytesToUuid } from "@dotrelay/contracts";
+import {
+  readStoredBrowserDeviceId,
+  removeStoredBrowserDeviceId,
+  storedBrowserDeviceIds,
+} from "./browser-storage";
 import {
   fetchWorkspaceBoundary,
   type WorkspaceBoundary,
@@ -219,21 +223,52 @@ export const fetchBrowserBoundary = async (
   );
 };
 
-/** Whether this browser holds the keys of `deviceId` for another account. */
-export const isOtherAccountsDevice = async (
-  pin: Readonly<{ origin: string; serverProfileId: string }>,
-  deviceId: string | null,
+/**
+ * Forgets the account's remembered Devices that the server refuses, once
+ * `deviceId` has replaced them. A Device the server still accepts, or whose
+ * state isn't certain, stays.
+ */
+export const forgetReplacedDevices = async (
+  profileId: WorkspaceProfileId,
+  browser: Omit<BrowserDevice, "deviceId" | "signing">,
   userId: string,
-): Promise<boolean> => {
-  if (deviceId === null) return false;
+  deviceId: string,
+): Promise<void> => {
+  const { origin, serverProfileId } = browser.pin;
+  const shared = readStoredBrowserDeviceId(origin, serverProfileId);
+  const refused: string[] = [];
   try {
-    const bundle = await createBrowserDeviceStorage(pin).load({
-      pin,
-      deviceId: uuidToBytes(deviceId),
+    for (const id of storedBrowserDeviceIds(origin, serverProfileId, userId)) {
+      // The browser's entry may be another account's Device, which the server
+      // refuses for this one.
+      if (id === deviceId || id === shared) continue;
+      try {
+        await browserDeviceProof({ ...browser, deviceId: id }).headers();
+      } catch (error) {
+        if (
+          error instanceof DeviceProofRequestError &&
+          error.code === "device_not_active"
+        )
+          refused.push(id);
+      }
+    }
+    if (refused.length === 0) return;
+    // The refusals only count if the same account is still signed in and its
+    // new Device works: another tab may have switched accounts since.
+    const boundary = await fetchDeviceBoundary(profileId, {
+      ...browser,
+      deviceId,
     });
-    return bytesToUuid(bundle.userId) !== userId.toLowerCase();
+    if (
+      boundary.connection !== "online" ||
+      boundary.session.userId !== userId ||
+      !boundary.device.active ||
+      boundary.device.id !== deviceId
+    )
+      return;
+    for (const id of refused)
+      removeStoredBrowserDeviceId(origin, serverProfileId, userId, id);
   } catch {
-    // Without its keys the entry is no use to any account.
-    return false;
+    // The ids stay, and the next setup or recovery tries again.
   }
 };

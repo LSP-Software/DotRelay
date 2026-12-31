@@ -312,7 +312,7 @@ test("a lost setup reply keeps another account's Device, and the retry finishes"
     [lostReply, () => Response.json({ idempotent: true })],
     previous,
   );
-  expect(result.stored).toEqual([previous, result.created]);
+  expect(result.stored).toEqual([previous, previous]);
   expect(result.requests).toBe(1);
   expect(result.keysSaved).toBe(true);
 });
@@ -328,10 +328,11 @@ test("a refused setup keeps the Device this browser remembered", async () => {
 });
 
 // How the server treats a setup request: it answers, creates the Device but
-// loses the reply, never gets the request, refuses, or behaves like the real
+// loses the reply, never gets the request, is unavailable, refuses, or behaves like the real
 // one and refuses only an account that already has a Device, with every other
 // reply lost.
-type SetupReply = "answers" | "lost" | "dropped" | "refuses" | "first-only";
+type SetupReply =
+  "answers" | "unavailable" | "lost" | "dropped" | "refuses" | "first-only";
 
 // A browser that account A already uses, unless it is new, and a server that
 // knows which account each Device belongs to. `setUp` and `open` each act as
@@ -352,6 +353,7 @@ const sharedBrowser = async (isNew = false) => {
   const { browserDeviceIdKey } = await import("./browser-storage");
   const { provisionBrowserDevice } = await import("./device-provisioning");
   const { createWorkspaceRefreshLoop } = await import("./workspace-session");
+  const { forgetDeviceProofs } = await import("./device-proof");
   const { fixtureDeviceProof, fixtureDeviceProofChallenge } =
     await import("./fixture-device-proof");
   await import(
@@ -392,6 +394,7 @@ const sharedBrowser = async (isNew = false) => {
   let reply: SetupReply = "answers";
   let wrappers: Record<string, string>[] = [];
   let created = "";
+  let boundaryRequests = 0;
   const boundaryFor = (deviceId: string | null) => {
     const empty = emptyWorkspaceBoundary("hosted", {
       connection: "online",
@@ -422,6 +425,8 @@ const sharedBrowser = async (isNew = false) => {
     }
     if (path.endsWith("/devices/bootstrap")) {
       if (reply === "dropped") throw new TypeError("Failed to fetch");
+      if (reply === "unavailable")
+        return Response.json({ code: "service_unavailable" }, { status: 503 });
       if (
         reply === "refuses" ||
         (reply === "first-only" && [...owners.values()].includes(user))
@@ -436,22 +441,28 @@ const sharedBrowser = async (isNew = false) => {
     }
     if (path.endsWith("/account-keys/wrappers"))
       return Response.json({ wrappers });
-    if (path.startsWith("/api/workspace/boundary"))
+    if (path.startsWith("/api/workspace/boundary")) {
+      boundaryRequests += 1;
       return Response.json(
         boundaryFor(new Headers(init?.headers).get("X-DotRelay-Device-Id")),
       );
+    }
     return Response.json({});
   }) as typeof fetch;
   return {
+    pin,
     accountA,
     accountC,
     deviceA: own.deviceId,
     created: () => created,
+    boundaryRequests: () => boundaryRequests,
+    revoke: (deviceId: string) => owners.delete(deviceId),
     entries: () => [...entries.values()],
     signInAs: (next: string) => {
       user = next;
     },
     setUp: async (...replies: SetupReply[]) => {
+      forgetDeviceProofs();
       const pending = new Map<string, never>();
       for (const next of replies) {
         reply = next;
@@ -479,6 +490,7 @@ const sharedBrowser = async (isNew = false) => {
     },
     // Unlocks the signed-in account with its recovery code.
     recover: async (next: SetupReply) => {
+      forgetDeviceProofs();
       reply = next;
       const recoveryCode = generateRecoveryCode();
       const signer = await createDeviceBootstrap({ pin, userId: user });
@@ -537,6 +549,7 @@ const sharedBrowser = async (isNew = false) => {
     },
     // The Device the workspace uses after a reload, or null.
     open: async () => {
+      forgetDeviceProofs();
       let dispose = () => {};
       const boundary = await new Promise<
         Parameters<
@@ -632,3 +645,90 @@ for (const reply of ["answers", "dropped"] as const)
     browser.signInAs(browser.accountA);
     expect(await browser.open()).toBe(browser.deviceA);
   });
+
+// The workspace can miss a working Device when the server is busy, or in a
+// tab that was open before another one finished, and offer setup again.
+for (const reply of ["dropped", "unavailable"] as const)
+  for (const isNew of [true, false])
+    test(`a repeated setup that is ${reply} keeps the working Device in ${isNew ? "a new" : "a shared"} browser`, async () => {
+      using browser = await sharedBrowser(isNew);
+      await browser.setUp("answers");
+      const working = browser.created();
+      await browser.setUp(reply);
+      expect(await browser.open()).toBe(working);
+      // A later refusal doesn't lose it either.
+      await browser.setUp("refuses");
+      expect(await browser.open()).toBe(working);
+    });
+
+test("a second tab's setup that never arrives keeps the Device the first tab created", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("lost");
+  await browser.setUp("dropped");
+  expect(await browser.open()).toBe(browser.created());
+});
+
+for (const reply of ["dropped", "unavailable", "refuses"] as const)
+  for (const isNew of [true, false])
+    test(`a recovery the server ${reply === "refuses" ? "refuses" : "doesn't confirm"} (${reply}) keeps the working Device in ${isNew ? "a new" : "a shared"} browser`, async () => {
+      using browser = await sharedBrowser(isNew);
+      await browser.setUp("answers");
+      const working = browser.created();
+      expect(await browser.recover(reply)).toContain("Could not recover");
+      expect(await browser.open()).toBe(working);
+    });
+
+for (const how of ["setup", "recovery"] as const)
+  test(`a confirmed ${how} forgets only Devices the server refuses`, async () => {
+    using browser = await sharedBrowser();
+    await browser.setUp("answers");
+    const first = browser.created();
+    await browser.setUp("dropped");
+    const finish = () =>
+      how === "setup" ? browser.setUp("answers") : browser.recover("answers");
+    await finish();
+    const second = browser.created();
+    // The id that was never created is gone; the working one stays.
+    expect(browser.entries()).toEqual([browser.deviceA, `${second},${first}`]);
+    browser.revoke(first);
+    await finish();
+    expect(browser.entries()).toEqual([
+      browser.deviceA,
+      `${browser.created()},${second}`,
+    ]);
+    expect(await browser.open()).toBe(browser.created());
+    browser.signInAs(browser.accountA);
+    expect(await browser.open()).toBe(browser.deviceA);
+  });
+
+test("switching accounts in another tab doesn't forget a working Device", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("answers");
+  const first = browser.created();
+  await browser.setUp("answers");
+  const second = browser.created();
+  const { forgetDeviceProofs, forgetReplacedDevices } =
+    await import("./device-proof");
+  forgetDeviceProofs();
+  browser.signInAs(browser.accountA);
+  await forgetReplacedDevices(
+    "hosted",
+    { apiOrigin: browser.pin.origin, pin: browser.pin },
+    browser.accountC,
+    second,
+  );
+  expect(browser.entries()).toEqual([browser.deviceA, `${second},${first}`]);
+});
+
+test("a second account's refresh asks for no more than the first one's", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("answers");
+  const requests = async () => {
+    const before = browser.boundaryRequests();
+    await browser.open();
+    return browser.boundaryRequests() - before;
+  };
+  const second = await requests();
+  browser.signInAs(browser.accountA);
+  expect(second).toBe(await requests());
+});

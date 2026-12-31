@@ -10,10 +10,9 @@ import type { Dispatch, SetStateAction } from "react";
 import { bytesToHex } from "@/lib/account-keys";
 import {
   probeBrowserLocalStorage,
-  readStoredBrowserDeviceId,
+  rememberBrowserDevice,
   removeStoredBrowserDeviceId,
   storedBrowserDeviceIds,
-  writeStoredBrowserDeviceId,
 } from "@/lib/browser-storage";
 import { describeThisBrowser } from "@/lib/device-describe";
 import { retryAfterSecondsFrom } from "@/lib/rate-limit";
@@ -21,8 +20,8 @@ import {
   browserDeviceProof,
   fetchBrowserBoundary,
   fetchDeviceBoundary,
-  isOtherAccountsDevice,
   fetchWithDeviceProof,
+  forgetReplacedDevices,
 } from "@/lib/device-proof";
 import {
   fetchWorkspaceBoundary,
@@ -54,9 +53,6 @@ import {
 export type PendingEnrollment = Readonly<{
   readonly bootstrap: DeviceBootstrap;
   readonly operationId: string;
-  // The id this account's entry held before this attempt, which a refusal
-  // puts back: another tab's setup may still need it.
-  readonly replacedDeviceId: string | null;
 }>;
 
 export type DeviceProvisioningContext = Readonly<{
@@ -188,32 +184,23 @@ export const provisionBrowserDevice = async (
         () => true,
         () => false,
       );
-    // A Device id that is already stored may belong to another account that
-    // uses this browser, or to another tab's setup, so it stays, and this one
-    // goes in this account's own entry. Nothing may be awaited between
-    // reading the entries and writing them: two tabs would then both find the
-    // browser unused, and the last one would replace the other's id.
     const userId = boundary.session.userId;
-    const stored = readStoredBrowserDeviceId(pin.origin, pin.serverProfileId);
-    const entryOwner = stored === null ? undefined : userId;
-    const replacedDeviceId = pending
-      ? pending.replacedDeviceId
-      : readStoredBrowserDeviceId(pin.origin, pin.serverProfileId, entryOwner);
     if (!pending)
       ctx.pendingEnrollment.set(
         pinKey,
-        Object.freeze({ bootstrap, operationId, replacedDeviceId }),
+        Object.freeze({ bootstrap, operationId }),
       );
-    let savedEarly = false;
-    if (keysSaved && stored !== bootstrap.deviceId)
+    // The ids already stored stay until the server has confirmed this Device:
+    // one may be another account's, another tab's, or this account's own
+    // working Device when the server only failed to report it.
+    if (keysSaved)
       try {
-        writeStoredBrowserDeviceId(
+        rememberBrowserDevice(
           pin.origin,
           pin.serverProfileId,
+          userId,
           bootstrap.deviceId,
-          entryOwner,
         );
-        savedEarly = true;
       } catch {
         // persistDeviceLocally tries again and tells the person.
       }
@@ -258,30 +245,13 @@ export const provisionBrowserDevice = async (
       // A refused first attempt created nothing. After an attempt whose reply
       // was lost the Device may exist: only a conflict rules that out, because
       // the server answers a repeated request before it looks for one.
-      if (
-        savedEarly &&
-        response.status < 500 &&
-        (!pending || code === "state_conflict") &&
-        readStoredBrowserDeviceId(
-          pin.origin,
-          pin.serverProfileId,
-          entryOwner,
-        ) === bootstrap.deviceId
-      ) {
+      if (response.status < 500 && (!pending || code === "state_conflict"))
         removeStoredBrowserDeviceId(
           pin.origin,
           pin.serverProfileId,
+          userId,
           bootstrap.deviceId,
-          entryOwner,
         );
-        if (replacedDeviceId !== null)
-          writeStoredBrowserDeviceId(
-            pin.origin,
-            pin.serverProfileId,
-            replacedDeviceId,
-            entryOwner,
-          );
-      }
       if (code !== "state_conflict")
         throw new ProvisioningMessage(
           bootstrapFailureMessage(
@@ -305,28 +275,16 @@ export const provisionBrowserDevice = async (
       } catch {
         return "records";
       }
-      // Another account's Device keeps the browser's entry; anything else
-      // there is this account's own older Device.
-      const owner = (await isOtherAccountsDevice(pin, stored, userId))
-        ? userId
-        : undefined;
       try {
-        writeStoredBrowserDeviceId(
+        rememberBrowserDevice(
           pin.origin,
           pin.serverProfileId,
+          userId,
           bootstrap.deviceId,
-          owner,
         );
       } catch {
         return "device-id";
       }
-      if (owner === undefined)
-        removeStoredBrowserDeviceId(
-          pin.origin,
-          pin.serverProfileId,
-          bootstrap.deviceId,
-          userId,
-        );
       // Verify from a fresh storage instance that a reload could recover
       // the bundle before durable enrollment is claimed.
       try {
@@ -338,11 +296,11 @@ export const provisionBrowserDevice = async (
       } catch {
         return "records";
       }
-      return readStoredBrowserDeviceId(
+      return storedBrowserDeviceIds(
         pin.origin,
         pin.serverProfileId,
-        owner,
-      ) === bootstrap.deviceId
+        userId,
+      ).includes(bootstrap.deviceId)
         ? "complete"
         : "device-id";
     };
@@ -441,6 +399,12 @@ export const provisionBrowserDevice = async (
       onOffline();
     }
     if (persistence === "complete") {
+      await forgetReplacedDevices(
+        profileId,
+        { apiOrigin, pin },
+        userId,
+        bootstrap.deviceId,
+      );
       onMessage((current) =>
         current?.includes("pending")
           ? current
