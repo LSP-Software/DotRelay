@@ -296,6 +296,10 @@ DB if forward repair is impossible, following the process below.
 
 ## Backup and restore
 
+Back up as a superuser or a role with `BYPASSRLS`. `security_request_logs` forces row-level
+security on its owner too, so `pg_dump` refuses to dump it as an ordinary application role and the
+backup fails. This includes the backup that `scripts/deploy-migrate.ts` takes with `DATABASE_URL`.
+
 With explicit environment settings above, run:
 
 ```sh
