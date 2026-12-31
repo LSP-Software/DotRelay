@@ -73,6 +73,7 @@ export type {
 export {
   AuditFactRepository,
   beginOperationWithCommand,
+  COMMAND_STAGE_OBJECT_ID,
   OperationRepository,
   ProtocolObjectRepository,
   SECURITY_REQUEST_ENDPOINT_TEMPLATES,

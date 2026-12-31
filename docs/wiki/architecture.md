@@ -50,7 +50,8 @@ lane commitments. Variable names are `256` ASCII bytes, descriptions `16 KiB` va
 and Values `1 MiB` validated UTF-8.
 
 The staging ceiling also counts an operation's command, so one Revision can add or edit at most
-`126` Variables. `createPublicationArtifacts` refuses more before anything is sent.
+`126` Variables. The command stops counting once its operation commits.
+`createPublicationArtifacts` refuses more before anything is sent.
 `publishVariables` in `packages/client` publishes larger changes as a chain of Revisions.
 
 The public problem registry is in `packages/contracts/src/errors.ts`. It preserves the stable
