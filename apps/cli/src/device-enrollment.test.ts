@@ -207,4 +207,22 @@ describe.concurrent("enrolling this machine", () => {
     expect((await machine.run("login")).exitCode).not.toBe(0);
     expect(await machine.recordedDevice()).toBe(String(pending.value.deviceId));
   });
+
+  test("device enroll leaves a working Device alone", async () => {
+    const server = createServer();
+    await using machine = await createMachine(server);
+    const login = await machine.run("login");
+
+    const enroll = await machine.run("device", "enroll");
+    expect(enroll.exitCode).toBe(0);
+    expect(enroll.value).toMatchObject({
+      active: true,
+      deviceId: login.value.deviceId,
+    });
+    const begin = await machine.run("device", "begin");
+    expect(begin.exitCode).toBe(4);
+    expect(begin.stderr).toContain("already an active device");
+    expect(server.posts).not.toContain("/api/v1/devices/enrollments");
+    expect(await machine.recordedDevice()).toBe(String(login.value.deviceId));
+  });
 });

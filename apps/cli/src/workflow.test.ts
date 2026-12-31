@@ -4395,7 +4395,11 @@ describe("protected CLI workflows", () => {
     const requestPath = `${import.meta.dir}/.tmp-enrollment-request`;
     const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
     const admin: StrictJsonClient = {
-      get: runtime.admin.get,
+      // The machine that asks to join is not an active Device yet.
+      get: async (path, fields) =>
+        path === "/api/v1/workspace/boundary"
+          ? { ...boundary, device: { active: false } }
+          : runtime.admin.get(path, fields),
       post: async (path, body) => {
         posts.push({ path, body });
         if (path === "/api/v1/devices/enrollments")

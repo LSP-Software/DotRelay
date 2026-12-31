@@ -388,9 +388,11 @@ export const enrollDevice = async (
     // has an active Device this installation joins through enrollment.
     if (!(error instanceof CliError) || error.code !== "state_conflict")
       throw error;
-    return beginDeviceEnrollment(options, output);
+    return startDeviceEnrollment(options, output);
   }
-  if (first.existing) return beginDeviceEnrollment(options, output);
+  // An installation that is already an active Device has nothing to enroll.
+  // Starting a request would replace its Device with one that waits for
+  // approval, and with no other Device, nothing could approve it.
   return {
     deviceId: first.deviceId,
     active: first.active,
@@ -501,6 +503,23 @@ const requestForApproval = async (
 };
 
 export const beginDeviceEnrollment = async (
+  options: WorkflowOptions,
+  output?: string,
+): ReturnType<typeof startDeviceEnrollment> => {
+  const recorded = await readDeviceId(
+    deviceMetadataPath(options.stateDirectory, options.profile.pin),
+  );
+  if (recorded && (await isUsableLocalDevice(options, recorded)))
+    throw new CliError(
+      "conflict",
+      "This machine is already an active device on your account, so there's nothing to enroll. Run dotrelay device begin on the machine you want to add.",
+      {},
+      "state_conflict",
+    );
+  return startDeviceEnrollment(options, output);
+};
+
+const startDeviceEnrollment = async (
   options: WorkflowOptions,
   output?: string,
 ): Promise<
