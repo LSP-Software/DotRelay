@@ -146,6 +146,42 @@ describe.skipIf(process.platform === "win32")("npm selector launcher", () => {
     expect(stdout).toContain("got-term");
   });
 
+  test("Ctrl-C in a terminal reaches the binary once", async () => {
+    const { project, selector } = await installSelector(
+      `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e '
+let count = 0;
+process.on("SIGINT", () => {
+  count += 1;
+  if (count === 1)
+    setTimeout(() => {
+      console.log("interrupts=" + count);
+      process.exit(3);
+    }, 500);
+});
+setInterval(() => undefined, 1000);
+console.log("ready");
+'
+`,
+    );
+    let output = "";
+    let interrupted = false;
+    const child = Bun.spawn([runtime, selector], {
+      cwd: project,
+      env: environment,
+      terminal: {
+        data: (terminal, data) => {
+          output += new TextDecoder().decode(data);
+          if (interrupted || !output.includes("ready")) return;
+          interrupted = true;
+          terminal.write("\x03");
+        },
+      },
+    });
+    expect(await child.exited).toBe(3);
+    expect(output).toContain("interrupts=1");
+  }, 20_000);
+
   test("re-raises the signal that ended the binary", async () => {
     const { project, selector } = await installSelector(
       "#!/bin/sh\nkill -HUP $$\n",

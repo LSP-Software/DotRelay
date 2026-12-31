@@ -1,4 +1,5 @@
 import { constants } from "node:os";
+import { isatty } from "node:tty";
 import type { DecodedVariable } from "@dotrelay/client";
 import type { ExportFormat, ParsedArguments } from "./args";
 import { bar, GLYPHS } from "./components";
@@ -186,35 +187,41 @@ const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 // Starts the command with inherited stdio and the given environment. Signals
 // this process receives are passed on so the command decides how to stop;
 // the result is its exit code, or 128 + the signal number when a signal
-// ended it, as a shell reports it.
+// ended it, as a shell reports it. Ctrl-C is the exception: a terminal sends
+// it to the command as well, and many commands take a second one as "stop
+// without cleaning up".
 export const spawnChildProcess: ChildProcessRunner = async (
   argv,
   environment,
 ) => {
-  let child: ReturnType<typeof Bun.spawn>;
-  try {
-    child = Bun.spawn([...argv], {
-      env: { ...environment },
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-  } catch {
-    throw new CliError(
-      "local-io",
-      `couldn't start ${JSON.stringify((argv[0] ?? "").slice(0, 128))}. Check that the command exists and is executable.`,
-      {},
-      "command_start_failed",
-    );
-  }
+  const inTerminal = [0, 1, 2].some((descriptor) => isatty(descriptor));
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  // The handlers go in first: the command can be up, and signalled, before
+  // spawn returns.
   const handlers = FORWARDED_SIGNALS.map((signal) => {
     const handler = () => {
-      child.kill(signal);
+      if (signal === "SIGINT" && inTerminal) return;
+      child?.kill(signal);
     };
     process.on(signal, handler);
     return [signal, handler] as const;
   });
   try {
+    try {
+      child = Bun.spawn([...argv], {
+        env: { ...environment },
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+    } catch {
+      throw new CliError(
+        "local-io",
+        `couldn't start ${JSON.stringify((argv[0] ?? "").slice(0, 128))}. Check that the command exists and is executable.`,
+        {},
+        "command_start_failed",
+      );
+    }
     const exitCode = await child.exited;
     const signal = child.signalCode;
     if (signal) {
