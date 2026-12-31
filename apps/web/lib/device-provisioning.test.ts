@@ -620,3 +620,15 @@ test("a refused retry in a second tab keeps the Device the first tab created", a
   await browser.setUp("dropped", "refuses");
   expect(await browser.open()).toBe(browser.created());
 });
+
+for (const reply of ["answers", "dropped"] as const)
+  test(`recovering a second account leaves the first one its Device when the server ${reply === "answers" ? "answers" : "can't be reached"}`, async () => {
+    using browser = await sharedBrowser();
+    const error = await browser.recover(reply);
+    if (reply === "answers") {
+      expect(error).toBeNull();
+      expect(await browser.open()).toBe(browser.created());
+    } else expect(error).toContain("Could not recover");
+    browser.signInAs(browser.accountA);
+    expect(await browser.open()).toBe(browser.deviceA);
+  });

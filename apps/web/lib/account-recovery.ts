@@ -60,8 +60,10 @@ import {
 } from "./account-trust";
 import {
   probeBrowserLocalStorage,
+  readStoredBrowserDeviceId,
   writeStoredBrowserDeviceId,
 } from "./browser-storage";
+import { isOtherAccountsDevice } from "./device-proof";
 import type { WorkspaceBoundary } from "@/lib/workspace-boundary";
 
 // In-browser Account Key recovery: the orchestration behind unlocking the
@@ -292,10 +294,17 @@ export const unlockAccount = async (
       });
       code.fill(0);
       await createBrowserDeviceStorage(pin).save(prepared.bootstrap.bundle);
+      // Another account's Device keeps the browser's entry.
+      const sharesBrowser = await isOtherAccountsDevice(
+        pin,
+        readStoredBrowserDeviceId(pin.origin, pin.serverProfileId),
+        boundary.session.userId,
+      );
       writeStoredBrowserDeviceId(
         pin.origin,
         pin.serverProfileId,
         prepared.bootstrap.deviceId,
+        sharesBrowser ? boundary.session.userId : undefined,
       );
       const response = await fetch(`${pin.origin}/api/v1/devices/bootstrap`, {
         method: "POST",
