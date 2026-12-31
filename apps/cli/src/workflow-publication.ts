@@ -67,6 +67,7 @@ import {
   type ValueOwnership,
   valueDiffsForPull,
 } from "./value-diff";
+import { cancelKilledUploads, withUploadRecords } from "./upload-record";
 import {
   createDeviceAdmin,
   ask,
@@ -736,6 +737,16 @@ export const settleEarlierPublication = async (
   }
 };
 
+const cancelOwnKilledUploads = async (
+  options: WorkflowOptions,
+  synced: Awaited<ReturnType<typeof syncWorkflow>>,
+): Promise<void> =>
+  cancelKilledUploads(
+    synced.workflow.transport,
+    options.stateDirectory,
+    synced.workflow.publicationContext.actorDeviceId,
+  );
+
 const plannedRevisionCount = (
   variables: readonly PublicationDraft[],
 ): number => {
@@ -761,6 +772,7 @@ export const publish = async (
 ): Promise<Record<string, unknown>> => {
   const synced = await syncWorkflow(options, parsed, { quiet: true });
   await settleEarlierPublication(synced);
+  await cancelOwnKilledUploads(options, synced);
   let draftVariables: readonly PublicationDraft[];
   if (mutation === "ROLLBACK" && rollback)
     draftVariables = draftForRollback(synced.variables, variables, rollback);
@@ -967,7 +979,10 @@ export const publish = async (
   // Tells a failure to prepare the changes from a failed upload.
   let uploading = false;
   let resized = false;
-  const transport = synced.workflow.transport;
+  const transport = withUploadRecords(
+    synced.workflow.transport,
+    options.stateDirectory,
+  );
   let published: Awaited<ReturnType<typeof publishVariables>>;
   try {
     let revision = 1;
@@ -1084,6 +1099,7 @@ export const isUndisclosedUserDefinedValue = (
   variable.value === null;
 
 export const shareEnvironmentWithPeerDevices = async (
+  options: WorkflowOptions,
   synced: Awaited<ReturnType<typeof syncWorkflow>>,
 ): Promise<void> => {
   // A pull can trigger peer sharing too; settle an older uncertain
@@ -1137,9 +1153,13 @@ export const shareEnvironmentWithPeerDevices = async (
       }),
     );
   if (draft.length === 0) return;
+  await cancelOwnKilledUploads(options, synced);
   try {
     await publishVariables({
-      transport: synced.workflow.transport,
+      transport: withUploadRecords(
+        synced.workflow.transport,
+        options.stateDirectory,
+      ),
       variables: draft,
       context,
     });

@@ -308,7 +308,7 @@ export const runProtectedWorkflow = async (
         );
       }
     }
-    await shareEnvironmentWithPeerDevices(synced);
+    await shareEnvironmentWithPeerDevices(options, synced);
     const entries = [
       ...groups.present.map((variable) => ({
         name: variable.name,

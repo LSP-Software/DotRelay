@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { hostname } from "node:os";
 import { PassThrough, Writable } from "node:stream";
 import {
   accountFingerprint,
@@ -7922,6 +7930,52 @@ describe("pushes too large for one Revision", () => {
       "It may be running right now on another device, so wait for it, then run the same command again. If that keeps failing",
     );
     expect(diagnostic.detail).toContain("within 24 hours");
+  }, 60_000);
+
+  test("a push cancels what a killed push of this Device left behind", async () => {
+    const runtime = await setup();
+    const uploads = `${runtime.stateDirectory}/uploads-${ids.device}`;
+    const records: string[] = [];
+    const first = await push(
+      runtime,
+      dotenv(1),
+      withStagingQuota(runtime.fetch, async (step) => {
+        if (step === "finalize") records.push(...(await readdir(uploads)));
+        return undefined;
+      }),
+    );
+    expect(first.stderr).toBe("");
+    expect(records).toHaveLength(1);
+    expect(await readdir(uploads)).toEqual([]);
+
+    const gone = Bun.spawn(["true"]);
+    await gone.exited;
+    const killed = crypto.randomUUID();
+    const running = crypto.randomUUID();
+    for (const [operationId, pid] of [
+      [killed, gone.pid],
+      [running, process.pid],
+    ] as const)
+      await Bun.write(
+        `${uploads}/${operationId}.json`,
+        JSON.stringify({ host: hostname(), pid }),
+      );
+    const cancelled: string[] = [];
+    // The killed push holds 255 objects until its upload is cancelled.
+    const full = withStagingQuota(runtime.fetch, undefined, 255);
+    const free = withStagingQuota(runtime.fetch);
+    const second = await push(runtime, dotenv(2), async (input, init) => {
+      const request = new Request(input as never, init);
+      if (request.method !== "DELETE")
+        return (cancelled.length > 0 ? free : full)(request);
+      cancelled.push(new URL(request.url).pathname.split("/").at(-1) ?? "");
+      return new Response(null, { status: 204 });
+    });
+    expect(second.stderr).toBe("");
+    expect(JSON.parse(second.stdout).message).toBe("Published");
+    // An upload another push is still using is left alone.
+    expect(cancelled).toEqual([killed]);
+    expect(await readdir(uploads)).toEqual([`${running}.json`]);
   }, 60_000);
 
   test("publishes in smaller Revisions when an interrupted push takes half the room", async () => {

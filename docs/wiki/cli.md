@@ -271,9 +271,10 @@ ids in `revisions`. Until the last one lands, a teammate who pulls gets only som
 If it stops partway, the command fails and says how many changes are saved. Running the same command
 again publishes the rest. A rollback is never split.
 
-A push that is killed can leave its unfinished upload on the server for up to 24 hours, and that
-upload counts against the same limit. The next push then goes out in smaller Revisions, or stops
-with `payload_too_large` and says when to run it again.
+An unfinished upload counts against the same limit, whether another Device is pushing right now or
+a killed push left it behind. The next push then goes out in smaller Revisions, or stops with
+`payload_too_large` and says to run it again. Each Device cancels its own killed uploads on its next
+push; the server removes any others within 24 hours.
 
 A line that still matches the baseline never undoes a teammate's change. If the Environment
 deleted a Variable since the baseline, an unchanged line lets the deletion stand, and an edited
