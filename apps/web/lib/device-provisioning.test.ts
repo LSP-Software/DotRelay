@@ -326,3 +326,195 @@ test("a refused setup keeps the Device this browser remembered", async () => {
   expect(result.stored).toEqual([previous]);
   expect((await setUpBrowser([refused])).stored).toEqual([undefined]);
 });
+
+// A browser that account A already uses, and a server that knows which account
+// each Device belongs to. `setUp` and `open` each act as a fresh page.
+const sharedBrowser = async () => {
+  const { createBrowserDeviceStorage, createDeviceBootstrap } =
+    await import("@dotrelay/client");
+  const { emptyWorkspaceBoundary } = await import("./workspace-boundary");
+  const { browserDeviceIdKey } = await import("./browser-storage");
+  const { provisionBrowserDevice } = await import("./device-provisioning");
+  const { createWorkspaceRefreshLoop } = await import("./workspace-session");
+  const { fixtureDeviceProof, fixtureDeviceProofChallenge } =
+    await import("./fixture-device-proof");
+  await import(
+    // @ts-expect-error The fake is a plain script without types.
+    "../../../packages/client/src/storage/fake-indexeddb.js"
+  );
+  const fake = (
+    globalThis as unknown as {
+      __dotrelayFakeIndexedDb: { install: () => void; uninstall: () => void };
+    }
+  ).__dotrelayFakeIndexedDb;
+  fake.install();
+  const pin = {
+    origin: "https://relay.example",
+    serverProfileId: crypto.randomUUID(),
+  };
+  const accountA = crypto.randomUUID();
+  const accountC = crypto.randomUUID();
+  const own = await createDeviceBootstrap({ pin, userId: accountA });
+  await createBrowserDeviceStorage(pin).save(own.bundle);
+  const entries = new Map([
+    [browserDeviceIdKey(pin.origin, pin.serverProfileId), own.deviceId],
+  ]);
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: (name: string) => entries.get(name) ?? null,
+        setItem: (name: string, value: string) => entries.set(name, value),
+        removeItem: (name: string) => entries.delete(name),
+      },
+    },
+  });
+  const owners = new Map([[own.deviceId, accountA]]);
+  let user = accountC;
+  let reply: "answers" | "lost" | "refuses" = "answers";
+  let created = "";
+  const boundaryFor = (deviceId: string | null) => {
+    const empty = emptyWorkspaceBoundary("hosted", {
+      connection: "online",
+      session: { active: true, userId: user },
+    });
+    return {
+      ...empty,
+      profile: { ...empty.profile, ...pin },
+      ...(deviceId && owners.get(deviceId) === user
+        ? { device: { active: true, label: "Active Device", id: deviceId } }
+        : {}),
+    };
+  };
+  const originalFetch = globalThis.fetch;
+  const fixtureSetting = process.env.DOTRELAY_WORKSPACE_FIXTURE;
+  process.env.DOTRELAY_WORKSPACE_FIXTURE = "1";
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/devices/proofs/challenges"))
+      return fixtureDeviceProofChallenge();
+    if (path.endsWith("/devices/proofs")) {
+      const { deviceId } = JSON.parse(String(init?.body)) as {
+        deviceId: string;
+      };
+      return owners.get(deviceId) === user
+        ? fixtureDeviceProof(new Request(path, init))
+        : Response.json({ code: "device_not_active" }, { status: 403 });
+    }
+    if (path.endsWith("/devices/bootstrap")) {
+      if (reply === "refuses")
+        return Response.json({ code: "state_conflict" }, { status: 409 });
+      created = (JSON.parse(String(init?.body)) as { deviceId: string })
+        .deviceId;
+      owners.set(created, user);
+      if (reply === "lost") throw new TypeError("Failed to fetch");
+      return Response.json({ idempotent: false });
+    }
+    if (path.startsWith("/api/workspace/boundary"))
+      return Response.json(
+        boundaryFor(new Headers(init?.headers).get("X-DotRelay-Device-Id")),
+      );
+    return Response.json({});
+  }) as typeof fetch;
+  return {
+    accountA,
+    accountC,
+    deviceA: own.deviceId,
+    created: () => created,
+    entries: () => [...entries.values()],
+    signInAs: (next: string) => {
+      user = next;
+    },
+    setUp: async (...replies: (typeof reply)[]) => {
+      const pending = new Map<string, never>();
+      for (const next of replies) {
+        reply = next;
+        await provisionBrowserDevice({
+          apiOrigin: pin.origin,
+          profileId: "hosted",
+          boundary: boundaryFor(null),
+          selectedProjectId: null,
+          selectedTeamId: null,
+          selectedTeamName: null,
+          selectedEnvironmentId: null,
+          environmentId: null,
+          pendingEnrollment: {
+            get: (name) => pending.get(name),
+            set: (name, value) => pending.set(name, value as never),
+            delete: (name) => pending.delete(name),
+          },
+          durableBrowserDevice: { add: () => {} },
+          onMessage: () => {},
+          onInProgress: () => {},
+          onCommit: () => {},
+          onOffline: () => {},
+        });
+      }
+    },
+    // The Device the workspace uses after a reload, or null.
+    open: async () => {
+      let dispose = () => {};
+      const boundary = await new Promise<
+        Parameters<
+          Parameters<typeof createWorkspaceRefreshLoop>[0]["setBoundary"]
+        >[0]
+      >((resolve) => {
+        ({ dispose } = createWorkspaceRefreshLoop({
+          profileId: "hosted",
+          teamId: null,
+          projectId: null,
+          environmentId: null,
+          boundary: boundaryFor(null),
+          recoveryWrappers: [],
+          accountUnlocked: false,
+          apiOrigin: pin.origin,
+          boundaryJson: { get: () => "", set: () => {} },
+          accountMasterKey: { get: () => null },
+          refreshMs: 60_000,
+          reconnectNowRef: { current: null },
+          setConnection: () => {},
+          setVerifiedAt: () => {},
+          setBoundary: resolve,
+          removeSessionByKey: () => {},
+        }));
+      });
+      dispose();
+      if (typeof boundary === "function") throw new Error("unexpected update");
+      return boundary.device.active ? (boundary.device.id ?? null) : null;
+    },
+    [Symbol.dispose]: () => {
+      globalThis.fetch = originalFetch;
+      if (fixtureSetting === undefined)
+        delete process.env.DOTRELAY_WORKSPACE_FIXTURE;
+      else process.env.DOTRELAY_WORKSPACE_FIXTURE = fixtureSetting;
+      Reflect.deleteProperty(globalThis, "window");
+      fake.uninstall();
+    },
+  };
+};
+
+test("a second account whose setup reply was lost still has its Device after a reload", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("lost");
+  expect(await browser.open()).toBe(browser.created());
+  browser.signInAs(browser.accountA);
+  expect(await browser.open()).toBe(browser.deviceA);
+  browser.signInAs(browser.accountC);
+  expect(await browser.open()).toBe(browser.created());
+});
+
+test("setting up a second account leaves the first one its Device", async () => {
+  using browser = await sharedBrowser();
+  await browser.setUp("lost", "answers");
+  expect(await browser.open()).toBe(browser.created());
+  browser.signInAs(browser.accountA);
+  expect(await browser.open()).toBe(browser.deviceA);
+});
+
+test("a refused setup of a second account leaves nothing behind", async () => {
+  for (const replies of [["refuses"], ["lost", "refuses"]] as const) {
+    using browser = await sharedBrowser();
+    await browser.setUp(...replies);
+    expect(browser.entries()).toEqual([browser.deviceA]);
+  }
+});

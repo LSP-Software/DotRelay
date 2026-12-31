@@ -1,22 +1,46 @@
 const STORAGE_PROBE_KEY = "dotrelay.browser-storage-probe";
 
+/**
+ * Where this browser keeps its Device id. With `userId` it is the entry of
+ * one account, for a browser whose own entry already names another
+ * account's Device.
+ */
 export const browserDeviceIdKey = (
   origin: string,
   serverProfileId: string,
-): string => `dotrelay.browser-device:${origin}:${serverProfileId}`;
+  userId?: string,
+): string =>
+  `dotrelay.browser-device:${origin}:${serverProfileId}${userId ? `:${userId}` : ""}`;
 
 export const readStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
+  userId?: string,
 ): string | null => {
   if (typeof window === "undefined") return null;
   try {
     return window.localStorage.getItem(
-      browserDeviceIdKey(origin, serverProfileId),
+      browserDeviceIdKey(origin, serverProfileId, userId),
     );
   } catch {
     return null;
   }
+};
+
+/**
+ * The Devices this browser remembers that may be the signed-in account's, in
+ * the order to try them.
+ */
+export const storedBrowserDeviceIds = (
+  origin: string,
+  serverProfileId: string,
+  userId: string | undefined,
+): readonly string[] => {
+  const ids = [
+    readStoredBrowserDeviceId(origin, serverProfileId),
+    userId ? readStoredBrowserDeviceId(origin, serverProfileId, userId) : null,
+  ];
+  return [...new Set(ids.filter((id) => id !== null))];
 };
 
 /**
@@ -29,10 +53,11 @@ export const writeStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
   deviceId: string,
+  userId?: string,
 ): void => {
   if (typeof window === "undefined")
     throw new Error("browser local storage is unavailable");
-  const key = browserDeviceIdKey(origin, serverProfileId);
+  const key = browserDeviceIdKey(origin, serverProfileId, userId);
   window.localStorage.setItem(key, deviceId);
   if (window.localStorage.getItem(key) !== deviceId)
     throw new Error("browser local storage could not keep the Device id");
@@ -45,10 +70,14 @@ export const removeStoredBrowserDeviceId = (
   origin: string,
   serverProfileId: string,
   deviceId: string,
+  userId?: string,
 ): void => {
-  if (readStoredBrowserDeviceId(origin, serverProfileId) !== deviceId) return;
+  if (readStoredBrowserDeviceId(origin, serverProfileId, userId) !== deviceId)
+    return;
   try {
-    window.localStorage.removeItem(browserDeviceIdKey(origin, serverProfileId));
+    window.localStorage.removeItem(
+      browserDeviceIdKey(origin, serverProfileId, userId),
+    );
   } catch {
     // The id of a Device that was never created is as good as none.
   }

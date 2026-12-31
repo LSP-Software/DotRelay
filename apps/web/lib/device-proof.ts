@@ -192,3 +192,28 @@ export const fetchDeviceBoundary = async (
     return fetchWorkspaceBoundary(profileId, scope);
   }
 };
+
+/**
+ * The workspace boundary as the first of these Devices that is active for the
+ * signed-in account sees it, or the session view when none is.
+ */
+export const fetchBrowserBoundary = async (
+  profileId: WorkspaceProfileId,
+  browser: Omit<BrowserDevice, "deviceId" | "signing">,
+  deviceIds: readonly string[],
+  environmentId?: string | null,
+): Promise<WorkspaceBoundary> => {
+  let boundary: WorkspaceBoundary | undefined;
+  for (const deviceId of deviceIds) {
+    boundary = await fetchDeviceBoundary(
+      profileId,
+      { ...browser, deviceId },
+      environmentId,
+    );
+    if (boundary.connection !== "online" || boundary.device.active) break;
+  }
+  return (
+    boundary ??
+    fetchWorkspaceBoundary(profileId, environmentId ? { environmentId } : {})
+  );
+};

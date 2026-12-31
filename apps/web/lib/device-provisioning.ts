@@ -12,12 +12,14 @@ import {
   probeBrowserLocalStorage,
   readStoredBrowserDeviceId,
   removeStoredBrowserDeviceId,
+  storedBrowserDeviceIds,
   writeStoredBrowserDeviceId,
 } from "@/lib/browser-storage";
 import { describeThisBrowser } from "@/lib/device-describe";
 import { retryAfterSecondsFrom } from "@/lib/rate-limit";
 import {
   browserDeviceProof,
+  fetchBrowserBoundary,
   fetchDeviceBoundary,
   fetchWithDeviceProof,
 } from "@/lib/device-proof";
@@ -128,6 +130,25 @@ export const bootstrapFailureMessage = (
 export const ACCOUNT_EXISTS_MESSAGE =
   "This account is already set up on another device. Enter the recovery code you saved then to unlock this browser.";
 
+// Whether this browser holds the keys of `deviceId` for another account.
+const isOtherAccountsDevice = async (
+  pin: Readonly<{ origin: string; serverProfileId: string }>,
+  deviceId: string | null,
+  userId: string,
+): Promise<boolean> => {
+  if (deviceId === null) return false;
+  try {
+    const bundle = await createBrowserDeviceStorage(pin).load({
+      pin,
+      deviceId: uuidToBytes(deviceId),
+    });
+    return bytesToHex(bundle.userId) !== bytesToHex(uuidToBytes(userId));
+  } catch {
+    // Without its keys the entry is no use to any account.
+    return false;
+  }
+};
+
 export const provisionBrowserDevice = async (
   ctx: DeviceProvisioningContext,
 ): Promise<void> => {
@@ -182,15 +203,24 @@ export const provisionBrowserDevice = async (
     // whose keys nobody has, and ask for a recovery code that was never
     // made. A failed save is reported after the request, as before. A Device
     // id that is already stored may belong to another account that uses this
-    // browser, so it is replaced only once the server has answered.
+    // browser, so it stays, and this one goes in this account's own entry.
+    const userId = boundary.session.userId;
+    const stored = readStoredBrowserDeviceId(pin.origin, pin.serverProfileId);
+    const entryOwner = stored === null ? undefined : userId;
+    const replaced = readStoredBrowserDeviceId(
+      pin.origin,
+      pin.serverProfileId,
+      entryOwner,
+    );
     let savedEarly = false;
-    if (readStoredBrowserDeviceId(pin.origin, pin.serverProfileId) === null)
+    if (stored !== bootstrap.deviceId)
       try {
         await createBrowserDeviceStorage(pin).save(bootstrap.bundle);
         writeStoredBrowserDeviceId(
           pin.origin,
           pin.serverProfileId,
           bootstrap.deviceId,
+          entryOwner,
         );
         savedEarly = true;
       } catch {
@@ -230,18 +260,32 @@ export const provisionBrowserDevice = async (
       );
     }
     if (!response.ok) {
-      // A refusal created nothing. After a server error, or an earlier
-      // attempt whose reply was lost, the Device may exist, so its id stays.
-      if (savedEarly && response.status < 500)
-        removeStoredBrowserDeviceId(
-          pin.origin,
-          pin.serverProfileId,
-          bootstrap.deviceId,
-        );
       const body = (await response.json().catch(() => null)) as {
         readonly code?: unknown;
       } | null;
       const code = typeof body?.code === "string" ? body.code : null;
+      // A refused first attempt created nothing. After an attempt whose reply
+      // was lost the Device may exist: only a conflict rules that out, because
+      // the server answers a repeated request before it looks for one.
+      if (
+        savedEarly &&
+        response.status < 500 &&
+        (!pending || code === "state_conflict")
+      ) {
+        removeStoredBrowserDeviceId(
+          pin.origin,
+          pin.serverProfileId,
+          bootstrap.deviceId,
+          entryOwner,
+        );
+        if (replaced !== null && replaced !== bootstrap.deviceId)
+          writeStoredBrowserDeviceId(
+            pin.origin,
+            pin.serverProfileId,
+            replaced,
+            entryOwner,
+          );
+      }
       if (code !== "state_conflict")
         throw new ProvisioningMessage(
           bootstrapFailureMessage(
@@ -265,15 +309,28 @@ export const provisionBrowserDevice = async (
       } catch {
         return "records";
       }
+      // Another account's Device keeps the browser's entry; anything else
+      // there is this account's own older Device.
+      const owner = (await isOtherAccountsDevice(pin, stored, userId))
+        ? userId
+        : undefined;
       try {
         writeStoredBrowserDeviceId(
           pin.origin,
           pin.serverProfileId,
           bootstrap.deviceId,
+          owner,
         );
       } catch {
         return "device-id";
       }
+      if (owner === undefined)
+        removeStoredBrowserDeviceId(
+          pin.origin,
+          pin.serverProfileId,
+          bootstrap.deviceId,
+          userId,
+        );
       // Verify from a fresh storage instance that a reload could recover
       // the bundle before durable enrollment is claimed.
       try {
@@ -285,8 +342,11 @@ export const provisionBrowserDevice = async (
       } catch {
         return "records";
       }
-      return readStoredBrowserDeviceId(pin.origin, pin.serverProfileId) ===
-        bootstrap.deviceId
+      return readStoredBrowserDeviceId(
+        pin.origin,
+        pin.serverProfileId,
+        owner,
+      ) === bootstrap.deviceId
         ? "complete"
         : "device-id";
     };
@@ -449,18 +509,17 @@ export const repairStaleEpoch = async (
   onInProgress(true);
   onMessage(null);
   try {
-    const storedId = readStoredBrowserDeviceId(pin.origin, pin.serverProfileId);
     const environmentScope = ctx.selectedEnvironmentId ?? ctx.environmentId;
-    const nextBoundary = storedId
-      ? await fetchDeviceBoundary(
-          profileId,
-          { apiOrigin: ctx.apiOrigin, pin, deviceId: storedId },
-          environmentScope,
-        )
-      : await fetchWorkspaceBoundary(
-          profileId,
-          environmentScope ? { environmentId: environmentScope } : {},
-        );
+    const nextBoundary = await fetchBrowserBoundary(
+      profileId,
+      { apiOrigin: ctx.apiOrigin, pin },
+      storedBrowserDeviceIds(
+        pin.origin,
+        pin.serverProfileId,
+        boundary.session.userId,
+      ),
+      environmentScope,
+    );
     if (nextBoundary.connection !== "online") {
       onOffline();
       onMessage(
