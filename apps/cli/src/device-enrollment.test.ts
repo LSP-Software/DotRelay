@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProblem, type ProblemCode } from "@dotrelay/contracts";
@@ -38,6 +38,7 @@ const createServer = () => {
   const wrappers = new Map<string, Array<Record<string, unknown>>>();
   const posts: string[] = [];
   let user = ada;
+  let signingKey = "";
   let loseBootstrapReply = false;
   const fetch: FetchFunction = async (input, init) => {
     const request = new Request(input as never, init);
@@ -70,14 +71,19 @@ const createServer = () => {
           wrapperId: body.wrapperId,
           type: "recovery-code",
           object: body.object,
+          creatorPublicKey: signingKey,
         },
       ]);
       return Response.json({ wrapperId: body.wrapperId, idempotent: false });
     }
     if (pathname === "/api/v1/devices/bootstrap") {
-      if ([...devices.values()].some((d) => d.userId === user && d.active))
+      if (
+        !body.recovery &&
+        [...devices.values()].some((d) => d.userId === user && d.active)
+      )
         return problem("state_conflict");
       devices.set(String(body.deviceId), { userId: user, active: true });
+      signingKey = String(body.ed25519PublicKey);
       if (loseBootstrapReply) {
         loseBootstrapReply = false;
         throw new TypeError("fetch failed");
@@ -255,5 +261,28 @@ describe.concurrent("enrolling this machine", () => {
     expect(complete.stderr).toBe("");
     expect(complete.exitCode).toBe(0);
     expect(await machine.recordedDevice()).toBe(String(first.value.deviceId));
+  });
+
+  test("a machine that gets the account key joins the signed roster", async () => {
+    const rosters = "/api/v1/account-keys/rosters";
+    const server = createServer();
+    await using first = await createMachine(server);
+    const login = await first.run("login");
+    expect(server.posts).toContain(rosters);
+
+    server.posts.length = 0;
+    await using second = await createMachine(server);
+    await second.run("login");
+    const code = second.path("code.txt");
+    await writeFile(code, String(login.value.recoveryCode), { mode: 0o600 });
+    const recovered = await second.run(
+      "device",
+      "recover",
+      "--recovery-code-file",
+      code,
+    );
+    expect(recovered.stderr).toBe("");
+    expect(recovered.exitCode).toBe(0);
+    expect(server.posts).toContain(rosters);
   });
 });

@@ -450,7 +450,52 @@ export const readRecoveryCode = async (
   });
 };
 
+// Lists this Device in the account's signed roster once it holds the account
+// key. A teammate can share Project keys only with rostered Devices, and the
+// roster is otherwise published only when an Environment opens, which a new
+// member can't do before keys are shared. It reads only the User's own
+// entries, so teammates are still first seen, and announced, by a session.
+const joinOwnRoster = async (options: WorkflowOptions): Promise<void> => {
+  try {
+    const authorized = await loadAuthorizedDevice(options);
+    const { boundary, userId, deviceId, keys } = authorized;
+    const accountMasterKey = await loadAccountMasterKey(options, deviceId);
+    if (!accountMasterKey) return;
+    await establishAccountTrust({
+      options,
+      boundary: {
+        ...boundary,
+        accountRosters: new Map(
+          [...boundary.accountRosters].filter(([id]) => id === userId),
+        ),
+        signingTrustDevices: boundary.signingTrustDevices.filter(
+          (device) => device.userId === userId,
+        ),
+      },
+      userId,
+      deviceId,
+      accountMasterKey,
+      encryptionPublicKey: await rawPublicKey(
+        keys.encryptionPublicKey as CryptoKey,
+      ),
+      signingPublicKey: await rawPublicKey(keys.signingPublicKey as CryptoKey),
+    });
+  } catch {
+    // The account key is already saved. The next session publishes the
+    // roster, and reports one that doesn't verify.
+  }
+};
+
 export const recoverAccountKey = async (
+  options: WorkflowOptions,
+  input: Parameters<typeof openAccountKey>[1],
+): ReturnType<typeof openAccountKey> => {
+  const result = await openAccountKey(options, input);
+  await joinOwnRoster(options);
+  return result;
+};
+
+const openAccountKey = async (
   options: WorkflowOptions,
   input: Readonly<{
     readonly recoveryCodeFile?: string;
@@ -804,6 +849,14 @@ export const recoverAccountKey = async (
 export const accountKeyTransferValidityMs = 5 * 60 * 1000;
 
 export const setupDeviceAccountKey = async (
+  options: WorkflowOptions,
+): ReturnType<typeof establishAccountKey> => {
+  const result = await establishAccountKey(options);
+  await joinOwnRoster(options);
+  return result;
+};
+
+const establishAccountKey = async (
   options: WorkflowOptions,
 ): Promise<
   Readonly<{
