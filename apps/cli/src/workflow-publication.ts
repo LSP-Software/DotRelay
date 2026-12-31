@@ -610,11 +610,11 @@ export const publicationFloor = (
   return floor === undefined ? {} : { authoredAtNotBeforeMs: floor };
 };
 
-// The service also answers this when one of the person's own interrupted
-// pushes still fills their staging room. A push checks its size before it
-// uploads, so by then that is the reason.
+// A push checks its own size before it uploads, so by then this answer means
+// the person's other uploads fill their room on the server. The CLI can't see
+// whether those are still running or were left behind.
 const STAGING_FULL_DETAIL =
-  "the server is still holding the unfinished upload of a push of yours that was interrupted, on this device or another, and it leaves no room for this one. The server removes it within 24 hours of that push.";
+  "the server has no room for this upload while another push of yours is unfinished. It may be running right now on another device, so wait for it, then run the same command again. If that keeps failing, an interrupted push left its upload behind, and the server removes it within 24 hours.";
 
 // Turns what stopped an upload into a message. When a split push stopped
 // partway, the message says how much is already saved and how to send the
@@ -669,8 +669,8 @@ const publicationFailure = (error: unknown, splitTotal: number): CliError => {
     return new CliError(
       category,
       partial
-        ? `${saved}The rest weren't: ${STAGING_FULL_DETAIL} Run the same command again after that to publish the rest.`
-        : `${STAGING_FULL_DETAIL} Nothing was published. Run the same command again after that.`,
+        ? `${saved}The rest weren't: ${STAGING_FULL_DETAIL}`
+        : `nothing was published: ${STAGING_FULL_DETAIL}`,
       details,
       code,
     );
@@ -1169,7 +1169,7 @@ export const shareEnvironmentWithPeerDevices = async (
           "transient",
           (cause as { problem?: { code?: string } }).problem?.code ===
             "payload_too_large"
-            ? `couldn't share this environment with your other devices: ${STAGING_FULL_DETAIL} Run the command again after that.`
+            ? `couldn't share this environment with your other devices: ${STAGING_FULL_DETAIL}`
             : partial
               ? `shared ${partial.publishedVariables} of this environment's ${partial.totalVariables} variables with your other devices, then stopped. Run the command again to share the rest.`
               : "couldn't share this environment with your other devices",

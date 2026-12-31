@@ -7905,7 +7905,7 @@ describe("pushes too large for one Revision", () => {
       expect(JSON.parse(unchanged.stdout).message).toContain("up to date");
     }, 60_000);
 
-  test("says when to try again when an interrupted push fills the staging room", async () => {
+  test("says to try again first when another push fills the staging room", async () => {
     const runtime = await setup();
     const blocked = await push(
       runtime,
@@ -7916,9 +7916,12 @@ describe("pushes too large for one Revision", () => {
     expect(blocked.stdout).toBe("");
     const diagnostic = JSON.parse(blocked.stderr);
     expect(diagnostic.code).toBe("payload_too_large");
-    expect(diagnostic.detail).toContain("a push of yours that was interrupted");
-    expect(diagnostic.detail).toContain("within 24 hours of that push");
-    expect(diagnostic.detail).toContain("Nothing was published");
+    // Two Devices pushing at once meet this too, and a retry then works.
+    expect(diagnostic.detail).toContain("nothing was published");
+    expect(diagnostic.detail).toContain(
+      "It may be running right now on another device, so wait for it, then run the same command again. If that keeps failing",
+    );
+    expect(diagnostic.detail).toContain("within 24 hours");
   }, 60_000);
 
   test("publishes in smaller Revisions when an interrupted push takes half the room", async () => {
