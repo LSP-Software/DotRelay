@@ -79,6 +79,11 @@ export const mapPersistenceError = (
   if (error instanceof AccountKeyWrapperNotActiveError)
     return { code: "state_conflict" };
   if (!(error instanceof Error)) return null;
+  // Prisma's interactive transaction ran out of time or was lost, and rolled
+  // back. Its messages say "expired" and "not found" about the transaction,
+  // not about anything the client sent, and the request is safe to retry.
+  if ("code" in error && error.code === "P2028")
+    return { code: "service_unavailable" };
   const message = error.message;
   if (message.includes("not active")) return { code: "device_not_active" };
   if (message.includes("not authorized") || message.includes("not disclosed"))

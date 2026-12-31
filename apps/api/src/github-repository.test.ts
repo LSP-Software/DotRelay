@@ -291,6 +291,33 @@ test("GitHub denial and absence answer identically and never retry", async () =>
   }
 });
 
+test("a 403 that carries GitHub's rate-limit signals is a rate limit, not a denial", async () => {
+  for (const headers of [
+    { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "130" },
+    { "x-ratelimit-remaining": "12", "Retry-After": "7" },
+  ]) {
+    let calls = 0;
+    const outcome = await resolveGitHubRepositoryIdentity(
+      delegatedAuth([{ providerId: "github", accessToken: "ghu_t" }]),
+      "auth-user",
+      { owner: "LSP-Software", name: "DotRelay" },
+      {
+        fetch: (async (_input: string | URL | Request) => {
+          calls += 1;
+          return new Response("rate limited", { status: 403, headers });
+        }) as typeof fetch,
+        sleep: async () => undefined,
+        now: () => 40_000,
+      },
+    );
+    expect(outcome).toEqual({
+      code: "github_rate_limited",
+      retryAfterSeconds: "Retry-After" in headers ? 7 : 90,
+    });
+    expect(calls).toBe(3);
+  }
+});
+
 test("a rejected credential is a definitive denial, not an outage", async () => {
   let calls = 0;
   const fetchImpl = (async (_input: string | URL | Request) => {
@@ -317,7 +344,7 @@ test("a rate limit is retried within budget and then resolved", async () => {
     if (calls < 3)
       return new Response("rate limited", {
         status: 429,
-        headers: { "Retry-After": "42" },
+        headers: { "Retry-After": "7" },
       });
     return Response.json({
       id: 1311418611,
@@ -345,9 +372,9 @@ test("a rate limit is retried within budget and then resolved", async () => {
     name: "DotRelay",
   });
   expect(calls).toBe(3);
-  // Each retry waits the server's Retry-After guidance (capped by the
-  // remaining budget), never the sub-second base backoff.
-  expect(sleeps).toEqual([30_000, 30_000]);
+  // Each retry waits the server's Retry-After guidance, never the
+  // sub-second base backoff.
+  expect(sleeps).toEqual([7000, 7000]);
 });
 
 test("an exhausted rate limit reports the reset window from GitHub's headers", async () => {
@@ -437,4 +464,36 @@ test("classic OAuth and personal tokens cannot supply delegated repository acces
     expect(result.code).toBe("repository_access_denied");
     expect(called).toBe(false);
   }
+});
+
+test("a rate limit longer than the budget is reported at once with its window", async () => {
+  let time = 0;
+  let calls = 0;
+  const outcome = await resolveGitHubRepositoryIdentity(
+    delegatedAuth([{ providerId: "github", accessToken: "ghu_t" }]),
+    "auth-user",
+    { owner: "LSP-Software", name: "DotRelay" },
+    {
+      fetch: (async (_input: string | URL | Request) => {
+        calls += 1;
+        // Past the deadline the real request is aborted.
+        if (time >= 30_000) throw new Error("aborted");
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "Retry-After": "60" },
+        });
+      }) as typeof fetch,
+      sleep: async (ms) => {
+        time += ms;
+      },
+      now: () => time,
+    },
+  );
+
+  expect(outcome).toEqual({
+    code: "github_rate_limited",
+    retryAfterSeconds: 60,
+  });
+  expect(calls).toBe(1);
+  expect(time).toBe(0);
 });

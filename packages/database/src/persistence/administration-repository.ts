@@ -454,17 +454,21 @@ export class MembershipAdministrationRepository {
     }>,
   ) {
     return inShortTransaction(database, async (transaction) => {
+      // Lock the Team, then the invitation, as revoking an invitation and
+      // deleting the Team do. The Team also comes before the operation insert
+      // below, which can take a key share on the accepting User row via its
+      // foreign key: membership activation takes Team locks before User locks
+      // too. An invitation never changes Team.
+      const addressed = await transaction.membershipInvitation.findUnique({
+        where: { id: input.invitationId },
+        select: { teamId: true },
+      });
+      if (addressed)
+        await transaction.$executeRaw`SELECT "id" FROM "teams" WHERE "id" = ${addressed.teamId} FOR UPDATE`;
       await transaction.$executeRaw`SELECT "id" FROM "membership_invitations" WHERE "id" = ${input.invitationId} FOR UPDATE`;
       const invitation = await transaction.membershipInvitation.findUnique({
         where: { id: input.invitationId },
       });
-      // Lock the Team row before the operation insert below can take a key
-      // share on the accepting User row via its foreign key, so this path
-      // takes Team locks before User locks, the same order as membership
-      // activation, and a concurrent accept and activation can never
-      // deadlock.
-      if (invitation)
-        await transaction.$executeRaw`SELECT "id" FROM "teams" WHERE "id" = ${invitation.teamId} FOR UPDATE`;
       const operation = await this.operations.begin(
         transaction,
         input.operation,

@@ -343,18 +343,26 @@ export const resolveGitHubRepositoryIdentity = async (
     // GitHub Access must be reported as a denial the User can repair by
     // re-authorizing, never as an outage no retry will cure. 403 and 404 are
     // conflated on purpose: the endpoint is not an existence oracle, so
-    // absence and denial answer identically.
+    // absence and denial answer identically. A 403 that carries GitHub's
+    // rate-limit signals (a Retry-After, or an exhausted
+    // x-ratelimit-remaining) is a rate limit instead: re-authorizing would
+    // not help, waiting does.
+    const retryAfterHeader =
+      response.headers.get("Retry-After") ??
+      response.headers.get("X-Retry-After");
+    const rateLimited =
+      response.status === 429 ||
+      (response.status === 403 &&
+        (retryAfterHeader !== null ||
+          response.headers.get("x-ratelimit-remaining") === "0"));
     if (
       response.status === 401 ||
-      response.status === 403 ||
+      (response.status === 403 && !rateLimited) ||
       response.status === 404
     )
       return { code: "repository_access_denied" };
-    const transient = response.status === 429 || response.status >= 500;
+    const transient = rateLimited || response.status >= 500;
     if (transient && attempt < RESOLVE_MAX_ATTEMPTS && now() < deadlineAt) {
-      const retryAfterHeader =
-        response.headers.get("Retry-After") ??
-        response.headers.get("X-Retry-After");
       const retryAfterMs =
         parseRetryAfterSeconds(retryAfterHeader, now) !== undefined
           ? (parseRetryAfterSeconds(retryAfterHeader, now) as number) * 1000
@@ -362,16 +370,16 @@ export const resolveGitHubRepositoryIdentity = async (
               RESOLVE_RETRY_MAX_DELAY_MS,
               RESOLVE_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
             );
-      await sleep(Math.min(retryAfterMs, Math.max(0, deadlineAt - now())));
-      continue;
+      // A wait the budget cannot hold would end in an aborted request that
+      // reads as an outage, so this answer is final instead.
+      if (now() + retryAfterMs < deadlineAt) {
+        await sleep(retryAfterMs);
+        continue;
+      }
     }
-    if (response.status === 429) {
+    if (rateLimited) {
       const retryAfterSeconds =
-        parseRetryAfterSeconds(
-          response.headers.get("Retry-After") ??
-            response.headers.get("X-Retry-After"),
-          now,
-        ) ??
+        parseRetryAfterSeconds(retryAfterHeader, now) ??
         parseRateResetSeconds(response.headers.get("x-ratelimit-reset"), now);
       return {
         code: "github_rate_limited",

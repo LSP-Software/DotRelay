@@ -180,8 +180,8 @@ describe("API observability boundary", () => {
           return { count: 3 };
         },
       },
-      $executeRaw: async () => {
-        calls.push("short-lived");
+      $executeRaw: async (query: TemplateStringsArray) => {
+        if (!query.join("").includes("set_config")) calls.push("short-lived");
         return 0;
       },
     };
@@ -228,7 +228,8 @@ describe("API observability boundary", () => {
       operation: { findMany: async () => [] },
       stagedObject: { deleteMany: async () => ({ count: 0 }) },
       securityRequestLog: { deleteMany: async () => ({ count: 0 }) },
-      $executeRaw: async () => {
+      $executeRaw: async (query: TemplateStringsArray) => {
+        if (query.join("").includes("set_config")) return 1;
         throw new Error("auth tables unavailable");
       },
     };
@@ -290,6 +291,7 @@ describe("API observability boundary", () => {
       },
       $transaction: async (callback: (database: unknown) => unknown) =>
         callback({
+          $executeRaw: async () => 1,
           securityRequestLog: {
             deleteMany: async () => ({ count: 2 }),
           },

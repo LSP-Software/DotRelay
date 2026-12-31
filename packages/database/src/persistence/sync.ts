@@ -1,3 +1,4 @@
+import { CBOR_LIMITS } from "@dotrelay/contracts";
 import { decideLaneDisclosure } from "../administration";
 import type { MutationKind } from "../generated/prisma/client";
 import { AdministrationDisclosureRepository } from "./disclosure";
@@ -76,6 +77,64 @@ const verifyRevisionDigest = (
 ) => {
   if (!sameBytes(digest, expected))
     throw new SyncIntegrityError(`${label} digest does not match`);
+};
+
+type RevisionSize = Readonly<{
+  readonly id: string;
+  readonly objects: bigint;
+  readonly bytes: bigint;
+}>;
+
+// Measures Revisions without loading them. Lanes the actor may not see are
+// counted too, so a page can only come out smaller than it had to be.
+const measureRevisions = (
+  database: PersistenceClient,
+  revisionIds: readonly string[],
+): Promise<RevisionSize[]> =>
+  database.$queryRaw<RevisionSize[]>`
+    SELECT
+      member."revisionId" AS "id",
+      COUNT(*) AS "objects",
+      SUM(octet_length(object."canonicalBytes")) AS "bytes"
+    FROM (
+      SELECT "id" AS "revisionId", "protocolObjectId"
+      FROM "revisions" WHERE "id" = ANY(${revisionIds}::uuid[])
+      UNION ALL
+      SELECT "revisionId", "protocolObjectId"
+      FROM "manifest_descriptors"
+      WHERE "revisionId" = ANY(${revisionIds}::uuid[])
+      UNION ALL
+      SELECT commitment."revisionId", lane."protocolObjectId"
+      FROM "revision_lane_commitments" commitment
+      JOIN "lane_objects" lane ON lane."id" = commitment."laneObjectId"
+      WHERE commitment."revisionId" = ANY(${revisionIds}::uuid[])
+    ) member
+    JOIN "protocol_objects" object ON object."id" = member."protocolObjectId"
+    GROUP BY member."revisionId"
+  `;
+
+// The longest run of Revisions one page may carry. A page counts a Revision
+// itself as one more object. The first always fits: staging bounds an
+// operation by the same limits and counts its command too, so a Revision has
+// at most one object fewer than a page allows.
+const fitPage = (
+  revisionIds: readonly string[],
+  sizes: readonly RevisionSize[],
+): readonly string[] => {
+  const sizeById = new Map(sizes.map((size) => [size.id, size]));
+  let objects = 0;
+  let bytes = 0;
+  const overflow = revisionIds.findIndex((id, index) => {
+    const size = sizeById.get(id);
+    if (!size) throw new SyncIntegrityError("revision history is incomplete");
+    objects += Number(size.objects) + 1;
+    bytes += Number(size.bytes);
+    return (
+      index > 0 &&
+      (objects > CBOR_LIMITS.maxSyncObjects || bytes > CBOR_LIMITS.maxSyncBytes)
+    );
+  });
+  return overflow === -1 ? revisionIds : revisionIds.slice(0, overflow);
 };
 
 export class SyncRepository {
@@ -201,9 +260,13 @@ export class SyncRepository {
         );
     }
     const remaining = chain.slice(afterIndex + 1);
-    const pageIds = remaining.slice(0, input.limit);
+    const candidateIds = remaining.slice(0, input.limit);
+    const pageIds =
+      candidateIds.length > 1
+        ? fitPage(candidateIds, await measureRevisions(database, candidateIds))
+        : candidateIds;
     const revisions = await database.revision.findMany({
-      where: { environmentId: input.environmentId, id: { in: pageIds } },
+      where: { environmentId: input.environmentId, id: { in: [...pageIds] } },
       include: {
         protocolObject: true,
         manifestDescriptor: {
@@ -299,7 +362,7 @@ export class SyncRepository {
     );
     const lastRevision = pageRevisions.at(-1);
     const nextCursor =
-      remaining.length > input.limit && lastRevision !== undefined
+      remaining.length > pageIds.length && lastRevision !== undefined
         ? Object.freeze({
             revisionId: lastRevision.id,
             revisionHash: copyBytes(

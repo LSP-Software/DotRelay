@@ -641,12 +641,27 @@ export class SecurityRequestLogRepository {
     `;
   }
 
-  async expire(database: TransactionDatabase, now: Date) {
-    return inShortTransaction(database, (transaction) =>
-      transaction.securityRequestLog.deleteMany({
-        where: { expiresAt: { lte: now } },
-      }),
-    );
+  async expire(
+    database: TransactionDatabase,
+    now: Date,
+    options?: ExpiryBatchOptions,
+  ) {
+    const count = await runExpiryBatches(async (batchSize) => {
+      const deleted = await inShortTransaction(
+        database,
+        async (transaction) => {
+          // Row-level security hides every row from the application role; this
+          // purpose shows a transaction the expired ones, so it can delete them.
+          await transaction.$executeRaw`SELECT set_config('dotrelay.security_request_log_access', 'expiry', true)`;
+          return transaction.securityRequestLog.deleteMany({
+            where: { expiresAt: { lte: now } },
+            limit: batchSize,
+          });
+        },
+      );
+      return { scanned: deleted.count, affected: deleted.count };
+    }, options);
+    return { count };
   }
 }
 

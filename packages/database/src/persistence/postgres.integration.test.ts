@@ -4,6 +4,7 @@ import {
   canonicalEncode,
   type CborValue,
   encodeProtocolObject,
+  encodeSyncPage,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   parseProtocolObject,
@@ -48,6 +49,7 @@ import {
   OperationRepository,
   ProjectRepository,
   ProtocolObjectRepository,
+  mutationToWire,
   PublicationRepository,
   SecurityRequestLogRepository,
   StagedObjectRepository,
@@ -3007,6 +3009,103 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     expect(page.nextCursor).toBeNull();
   });
 
+  test("pages a long history so every page fits the synchronization limits", async () => {
+    const { device, projectId, teamId, user } =
+      await createProjectFixture("sync-limits");
+    const publications = new PublicationRepository();
+    const environmentId = crypto.randomUUID();
+    const serverProfile = await database.serverProfile.findFirstOrThrow({
+      where: { users: { some: { id: user.id } } },
+    });
+    const encryption = await generateEncryptionKeyPair();
+    const signing = await generateSigningKeyPair();
+    const fixtureContext = {
+      actorUserId: user.id,
+      actorDeviceId: device.id,
+      projectId,
+      environmentId,
+    };
+    const publicationIds: string[] = [];
+    let head: { readonly id: string; readonly digest: Uint8Array } | null =
+      null;
+    // Each Revision is 42 objects (a definition and a value lane for each
+    // of 20 Variables, the descriptor and the Revision itself).
+    for (let revision = 0; revision < 7; revision += 1) {
+      const artifacts = await createPublicationArtifacts(
+        Array.from({ length: 20 }, (_, index) =>
+          manifestBindingVariable(`LIMIT_${revision}_${index}`),
+        ),
+        {
+          serverProfileId: serverProfile.id,
+          teamId,
+          projectId,
+          environmentId,
+          actorUserId: user.id,
+          actorDeviceId: device.id,
+          projectEpoch: 1,
+          expectedHeadId: head?.id ?? null,
+          expectedHeadHash: head?.digest ?? null,
+          valueRecipientPublicKey: encryption.publicKey,
+          signingPrivateKey: signing.privateKey,
+          mutation: head ? "MANIFEST_UPDATE" : "GENESIS",
+        },
+      );
+      const publication = await publicationFromArtifacts(
+        artifacts,
+        fixtureContext,
+      );
+      if (head) await publications.publishRevision(database, publication);
+      else
+        await new EnvironmentRepository().createWithGenesis(database, {
+          environmentId,
+          projectId,
+          createdByUserId: user.id,
+          publication,
+        });
+      head = {
+        id: publication.revision.id,
+        digest: publication.revisionObject.digest,
+      };
+      publicationIds.push(publication.revision.id);
+    }
+
+    const pages: string[][] = [];
+    let cursor: Awaited<
+      ReturnType<SyncRepository["synchronize"]>
+    >["nextCursor"] = null;
+    do {
+      const page: Awaited<ReturnType<SyncRepository["synchronize"]>> =
+        await new SyncRepository().synchronize(database, {
+          actorUserId: user.id,
+          actorDeviceId: device.id,
+          environmentId,
+          trustedRevisionId: environmentId,
+          trustedRevisionHash: new Uint8Array(48),
+          ...(cursor
+            ? {
+                cursorRevisionId: cursor.revisionId,
+                cursorRevisionHash: cursor.revisionHash,
+              }
+            : {}),
+          limit: 256,
+        });
+      expect(() =>
+        encodeSyncPage({
+          ...page,
+          revisions: page.revisions.map((revision) => ({
+            ...revision,
+            mutation: mutationToWire(revision.mutation),
+          })),
+          nextCursor: null,
+        }),
+      ).not.toThrow();
+      pages.push(page.revisions.map((revision) => revision.id));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(pages.flat()).toEqual(publicationIds);
+    expect(pages.map((page) => page.length)).toEqual([5, 2]);
+  }, 60_000);
+
   test("expires only disposable staging and Security Request Log rows", async () => {
     const { device, user } = await createAuthorizedDeviceFixture();
     const operations = new OperationRepository();
@@ -3124,6 +3223,58 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     }
   });
 
+  test("expires Security Request Logs as an application role that row-level security binds", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    // The default test role is a superuser, which no policy applies to.
+    const role = `dotrelay_app_${crypto.randomUUID().replaceAll("-", "")}`;
+    const password = crypto.randomUUID();
+    const roleUrl = new URL(testDatabaseUrl);
+    roleUrl.username = role;
+    roleUrl.password = password;
+    const now = new Date();
+    await database.$executeRawUnsafe(
+      `CREATE ROLE ${role} LOGIN PASSWORD '${password}' NOSUPERUSER NOBYPASSRLS; GRANT SELECT, INSERT, DELETE ON TABLE "security_request_logs" TO ${role};`,
+    );
+    const application = createDatabaseClient(roleUrl.toString());
+    const logs = new SecurityRequestLogRepository();
+    const endpointTemplate = "/device";
+    const remaining = () =>
+      database.securityRequestLog.count({ where: { endpointTemplate } });
+    try {
+      for (const offsetMs of [-180_000, -120_000, -60_000, 60_000])
+        await logs.append(application, {
+          ipAddress: "192.0.2.77",
+          endpointTemplate,
+          httpStatus: 302,
+          transferBytes: 0n,
+          requestedAt: new Date(now.getTime() + offsetMs - 60_000),
+          expiresAt: new Date(now.getTime() + offsetMs),
+        });
+      expect(await remaining()).toBe(4);
+
+      // Expiry opens no read path: without its setting the application role
+      // sees nothing, and with it only the rows that have expired.
+      expect(await application.securityRequestLog.count()).toBe(0);
+      expect(
+        await application.$transaction(async (transaction) => {
+          await transaction.$executeRaw`SELECT set_config('dotrelay.security_request_log_access', 'expiry', true)`;
+          return transaction.securityRequestLog.count();
+        }),
+      ).toBe(3);
+      expect(
+        (await logs.expire(application, now, { batchSize: 2 })).count,
+      ).toBe(3);
+      expect(await remaining()).toBe(1);
+      // The setting ends with each transaction.
+      expect(await application.securityRequestLog.count()).toBe(0);
+    } finally {
+      await application.$disconnect();
+      await database.$executeRawUnsafe(
+        `REVOKE ALL ON TABLE "security_request_logs" FROM ${role}; DROP ROLE ${role};`,
+      );
+    }
+  });
+
   test("keeps accepted protocol objects and Audit Facts append-only", async () => {
     const { user } = await createAuthorizedDeviceFixture();
     const operations = new OperationRepository();
@@ -3184,6 +3335,246 @@ integrationDescribe("PostgreSQL persistence integration", () => {
     });
     return { ...member, membership };
   };
+
+  // Resolves once another session waits for a lock this connection holds. An
+  // operation that settles or never waits ends the test early, so its own
+  // error shows and the connection still closes.
+  const waitUntilBlocking = async (
+    holder: Client,
+    operation: Promise<unknown>,
+  ) => {
+    let settled = false;
+    const settle = () => {
+      settled = true;
+    };
+    operation.then(settle, settle);
+    const deadline = Date.now() + 3_000;
+    const isBlocking = async () =>
+      (
+        await holder.query(
+          "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+      ).rowCount === 1;
+    while (!(await isBlocking())) {
+      if (settled) {
+        await operation;
+        throw new Error("the operation finished without waiting for the lock");
+      }
+      if (Date.now() > deadline)
+        throw new Error("the operation never waited for the lock");
+      await Bun.sleep(10);
+    }
+  };
+
+  test("accepting an invitation cannot deadlock with revoking it", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { device, teamId, user } = await createProjectFixture("accept-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const invited = await createUserAndDevice(profile.serverProfileId);
+    const memberships = new MembershipAdministrationRepository();
+    const invitation = await memberships.invite(database, {
+      teamId,
+      providerSubject: invited.user.githubSubject,
+      operation: {
+        ...(await createOperationInput(user.id, "accept-race-invite")),
+        actorDeviceId: device.id,
+      },
+    });
+    if (!("invitation" in invitation)) throw new Error("invitation missing");
+    const invitationId = invitation.invitation.id;
+    // Revoking an invitation, and deleting the Team, lock the Team first and
+    // the invitation second. Hold the Team while an acceptance queues.
+    const revoking = new Client({ connectionString: testDatabaseUrl.href });
+    await revoking.connect();
+    try {
+      await revoking.query("BEGIN");
+      await revoking.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const accepting = memberships.accept(database, {
+        invitationId,
+        userId: invited.user.id,
+        operation: await createOperationInput(
+          invited.user.id,
+          "accept-race-accept",
+        ),
+      });
+      accepting.catch(() => undefined);
+      await waitUntilBlocking(revoking, accepting);
+      await revoking.query(
+        "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
+        [invitationId],
+      );
+      await revoking.query("COMMIT");
+      expect(await accepting).toMatchObject({
+        membership: { lifecycle: "PENDING_KEY_GRANT" },
+      });
+    } finally {
+      await revoking.end();
+    }
+  });
+
+  test("deleting an account cannot deadlock with sharing keys with that User", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { teamId, user } = await createProjectFixture("delete-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const member = await addActiveMember(teamId, profile.serverProfileId);
+    // Sharing Project keys locks the Team first and the User second. Hold the
+    // Team while the deletion queues.
+    const sharing = new Client({ connectionString: testDatabaseUrl.href });
+    await sharing.connect();
+    try {
+      await sharing.query("BEGIN");
+      await sharing.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const deleting = new AccountLifecycleRepository().deleteAccount(
+        database,
+        {
+          confirmUserId: member.user.id,
+          operation: {
+            ...(await createOperationInput(member.user.id, "delete-race")),
+            actorDeviceId: member.device.id,
+          },
+        },
+      );
+      deleting.catch(() => undefined);
+      await waitUntilBlocking(sharing, deleting);
+      await sharing.query(
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
+        [member.user.id],
+      );
+      await sharing.query("COMMIT");
+      await deleting;
+    } finally {
+      await sharing.end();
+    }
+    expect(
+      await database.membership.findUniqueOrThrow({
+        where: { id: member.membership.id },
+      }),
+    ).toMatchObject({ lifecycle: "REMOVED" });
+  });
+
+  test("deleting an account locks a Team joined while the deletion waited", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { teamId, user } = await createProjectFixture("delete-join-race");
+    const profile = await database.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { serverProfileId: true },
+    });
+    const joiner = await createUserAndDevice(profile.serverProfileId);
+    const joining = new Client({ connectionString: testDatabaseUrl.href });
+    const sharing = new Client({ connectionString: testDatabaseUrl.href });
+    await joining.connect();
+    await sharing.connect();
+    try {
+      await joining.query("BEGIN");
+      await joining.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [
+        joiner.user.id,
+      ]);
+      const deleting = new AccountLifecycleRepository().deleteAccount(
+        database,
+        {
+          confirmUserId: joiner.user.id,
+          operation: {
+            ...(await createOperationInput(joiner.user.id, "delete-join")),
+            actorDeviceId: joiner.device.id,
+          },
+        },
+      );
+      deleting.catch(() => undefined);
+      await waitUntilBlocking(joining, deleting);
+      const membershipId = crypto.randomUUID();
+      await joining.query(
+        `INSERT INTO memberships (id, "teamId", "userId", "createdAt") VALUES ($1, $2, $3, now())`,
+        [membershipId, teamId, joiner.user.id],
+      );
+      await sharing.query("BEGIN");
+      // The insert above holds a key share on the Team, which this allows.
+      await sharing.query(
+        "SELECT id FROM teams WHERE id = $1 FOR NO KEY UPDATE",
+        [teamId],
+      );
+      await joining.query("COMMIT");
+      await waitUntilBlocking(sharing, deleting);
+      await sharing.query(
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
+        [joiner.user.id],
+      );
+      await sharing.query("COMMIT");
+      await deleting;
+      expect(
+        await database.membership.findUniqueOrThrow({
+          where: { id: membershipId },
+        }),
+      ).toMatchObject({ lifecycle: "REMOVED" });
+    } finally {
+      await joining.end();
+      await sharing.end();
+    }
+  });
+
+  test("purging a Team cannot deadlock with work on its invitations", async () => {
+    if (!testDatabaseUrl) throw new Error("DATABASE_URL is required");
+    const { device, teamId, user } = await createProjectFixture("purge-race");
+    const invitation = await new MembershipAdministrationRepository().invite(
+      database,
+      {
+        teamId,
+        providerSubject: "purge-race-invitee",
+        operation: {
+          ...(await createOperationInput(user.id, "purge-race-invite")),
+          actorDeviceId: device.id,
+        },
+      },
+    );
+    if (!("invitation" in invitation)) throw new Error("invitation missing");
+    const teams = new TeamLifecycleRepository();
+    const deletedAt = new Date();
+    await teams.deleteTeam(database, {
+      teamId,
+      confirmName: "purge-race",
+      operation: {
+        ...(await createOperationInput(user.id, "purge-race-delete")),
+        actorDeviceId: device.id,
+      },
+      now: deletedAt,
+    });
+    // Accepting or revoking an invitation locks the Team first and the
+    // invitation second. Hold the Team while the purge queues.
+    const accepting = new Client({ connectionString: testDatabaseUrl.href });
+    await accepting.connect();
+    try {
+      await accepting.query("BEGIN");
+      await accepting.query("SELECT id FROM teams WHERE id = $1 FOR UPDATE", [
+        teamId,
+      ]);
+      const purging = teams.purgeDeletedTeams(
+        database,
+        new Date(deletedAt.getTime() + TEAM_PURGE_AFTER_MS + 1),
+      );
+      purging.catch(() => undefined);
+      await waitUntilBlocking(accepting, purging);
+      await accepting.query(
+        "SELECT id FROM membership_invitations WHERE id = $1 FOR UPDATE NOWAIT",
+        [invitation.invitation.id],
+      );
+      await accepting.query("COMMIT");
+      await purging;
+    } finally {
+      await accepting.end();
+    }
+    expect(
+      await database.team.findUnique({ where: { id: teamId } }),
+    ).toBeNull();
+  });
 
   test("lets a Member leave like a removal and keeps the last owner", async () => {
     const { device, projectId, teamId, user } =
