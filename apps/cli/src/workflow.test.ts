@@ -5263,6 +5263,7 @@ describe("protected CLI workflows", () => {
     let reachable = true;
     let loseReply = false;
     let dropAfterReply = false;
+    let commitLate = false;
     const seen = new Set<string>();
     const admin: StrictJsonClient = {
       get: async (path, fields) => {
@@ -5278,6 +5279,7 @@ describe("protected CLI workflows", () => {
       post: async (path, body, fields, options) => {
         if (path !== "/api/v1/account-keys/wrappers")
           return runtime.admin.post(path, body, fields, options);
+        if (commitLate) throw new Error("connection lost");
         const idempotent = seen.has(String(body.operationId));
         seen.add(String(body.operationId));
         if (!idempotent) active = String(body.wrapperId);
@@ -5312,6 +5314,10 @@ describe("protected CLI workflows", () => {
         loseReply = true;
         dropAfterReply = true;
       },
+      // The connection drops while the server is still working on the post.
+      commitLate: () => {
+        commitLate = true;
+      },
       reconnect: () => {
         reachable = true;
         dropAfterReply = false;
@@ -5343,6 +5349,19 @@ describe("protected CLI workflows", () => {
     const { exitCode, report } = await service.backup();
     expect(exitCode).not.toBe(0);
     expect(service.active()).not.toBe("old");
+    expect(String(report.detail)).not.toContain("still works");
+    expect(String(report.detail)).toContain("dotrelay device backup");
+  });
+
+  test("device backup doesn't vouch for the old code while the server may still switch", async () => {
+    const runtime = await setup({
+      accountMasterKey: generateAccountMasterKey(),
+    });
+    const service = rotatingService(runtime);
+    service.commitLate();
+    const { exitCode, report } = await service.backup();
+    expect(exitCode).not.toBe(0);
+    expect(service.active()).toBe("old");
     expect(String(report.detail)).not.toContain("still works");
     expect(String(report.detail)).toContain("dotrelay device backup");
   });

@@ -267,13 +267,13 @@ const publishRotatedCode = async (
   try {
     return await publishRecoveryWrapper(admin, pending);
   } catch {
-    const active = await isActiveCode(admin, pending).catch(() => null);
-    if (active) return "published";
+    if (await isActiveCode(admin, pending).catch(() => false))
+      return "published";
+    // A code that isn't active yet may still become so: the server can
+    // commit the request after the connection is gone.
     throw new CliError(
       "transient",
-      active === false
-        ? "The new recovery code didn't reach the server, so your old recovery code still works. Run dotrelay device backup again to retry with the same new code."
-        : "Couldn't confirm whether the new recovery code reached the server. If it did, your old recovery code no longer works, so don't rely on it. Run dotrelay device backup again to get the new code.",
+      "Couldn't confirm whether the new recovery code reached the server. If it did, your old recovery code no longer works, so don't rely on it. Run dotrelay device backup again to get the new code.",
       {},
       "recovery_code_not_published",
     );
